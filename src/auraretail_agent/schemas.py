@@ -4,10 +4,37 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via a sibling temp file, fsync, and os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _finite_float(value: Any) -> float:
@@ -161,8 +188,10 @@ class DriftMetric(StrictModel):
     current_n: int = Field(ge=0)
     psi: FiniteFloat = Field(ge=0.0)
     wasserstein_distance: FiniteFloat = Field(ge=0.0)
+    normalized_wasserstein: FiniteFloat = Field(default=0.0, ge=0.0)
     ks_statistic: FiniteFloat = Field(ge=0.0, le=1.0)
     p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    adjusted_p_value: FiniteFloat = Field(default=1.0, ge=0.0, le=1.0)
     severity: Literal["INFO", "WARNING", "CRITICAL"]
     drifted: bool
 
@@ -239,6 +268,7 @@ class PipelineInsightsReport(StrictModel):
     run_id: str = Field(min_length=1)
     generated_at_utc: str = Field(min_length=1)
     execution_mode: str = Field(min_length=1)
+    dataset_fingerprint: str = Field(default="")
     dataset_summary: dict[str, int]
     table_audits: list[TableAuditReport]
     overall_dq_score: FiniteFloat = Field(ge=0.0, le=100.0)
@@ -257,6 +287,5 @@ class PipelineInsightsReport(StrictModel):
 def export_json_schema(output_path: Path) -> dict[str, Any]:
     """Generate and persist the JSON Schema for PipelineInsightsReport."""
     schema = PipelineInsightsReport.model_json_schema()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(output_path, json.dumps(schema, indent=2) + "\n")
     return schema

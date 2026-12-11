@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import shutil
 from typing import Literal
 from uuid import uuid4
+
+import pandas as pd
 
 from auraretail_agent.auditor import audit_all_tables, detect_anomalies
 from auraretail_agent.data_loader import (
@@ -30,6 +34,7 @@ from auraretail_agent.schemas import (
     RootCauseSlice,
     SemanticCatalogSummary,
     TableAuditReport,
+    _atomic_write_text,
 )
 from auraretail_agent.sql_guardrails import SQLGuardrailValidator
 from auraretail_agent.visualization import (
@@ -56,6 +61,23 @@ class PipelineConfig:
     location: str = "US"
     max_bytes_billed: int = 100 * 1024 * 1024
     docs_images_dir: Path | None = None
+
+
+def compute_dataset_fingerprint(tables: dict[str, pd.DataFrame]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over sorted table names, schemas, and row counts."""
+    manifest = [
+        {
+            "table": table_name,
+            "row_count": int(len(df)),
+            "columns": [
+                {"name": str(col), "dtype": str(df[col].dtype)}
+                for col in df.columns
+            ],
+        }
+        for table_name, df in sorted(tables.items())
+    ]
+    payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _build_recommendations(
@@ -284,6 +306,8 @@ def run_pipeline(
                 assert cfg.project_id and cfg.dataset_id
                 tables = _load_bigquery_tables(executor, cfg.project_id, cfg.dataset_id)
             meta["table_counts"] = {name: int(len(df)) for name, df in tables.items()}
+            dataset_fingerprint = compute_dataset_fingerprint(tables)
+            meta["dataset_fingerprint"] = dataset_fingerprint
 
         with logger.span("schema_introspection") as meta:
             schema = executor.introspect_schema()
@@ -413,6 +437,7 @@ def run_pipeline(
             run_id=run_id,
             generated_at_utc=datetime.now(timezone.utc).isoformat(),
             execution_mode=cfg.mode,
+            dataset_fingerprint=dataset_fingerprint,
             dataset_summary={name: int(len(df)) for name, df in tables.items()},
             table_audits=table_audits,
             overall_dq_score=overall_dq_score,
@@ -429,7 +454,7 @@ def run_pipeline(
         )
 
         report_path = output_dir / "pipeline_report.json"
-        report_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(report_path, report.model_dump_json(indent=2) + "\n")
         logger.log_event("pipeline.complete", status="ok", report_path=str(report_path))
         return report
     finally:

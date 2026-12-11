@@ -250,6 +250,12 @@
           "title": "Wasserstein Distance",
           "type": "number"
         },
+        "normalized_wasserstein": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Normalized Wasserstein",
+          "type": "number"
+        },
         "ks_statistic": {
           "maximum": 1.0,
           "minimum": 0.0,
@@ -260,6 +266,13 @@
           "maximum": 1.0,
           "minimum": 0.0,
           "title": "P Value",
+          "type": "number"
+        },
+        "adjusted_p_value": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Adjusted P Value",
           "type": "number"
         },
         "severity": {
@@ -879,6 +892,11 @@
     "execution_mode": {
       "minLength": 1,
       "title": "Execution Mode",
+      "type": "string"
+    },
+    "dataset_fingerprint": {
+      "default": "",
+      "title": "Dataset Fingerprint",
       "type": "string"
     },
     "dataset_summary": {

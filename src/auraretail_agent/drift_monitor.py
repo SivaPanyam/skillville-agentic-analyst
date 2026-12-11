@@ -12,10 +12,12 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from auraretail_agent.hypothesis_engine import _holm_bonferroni
 from auraretail_agent.schemas import (
     DriftMetric,
     SemanticCatalog,
     SemanticColumnEntry,
+    _atomic_write_text,
 )
 
 _CRYPTIC_CATALOG_METADATA: dict[str, dict[str, Any]] = {
@@ -121,13 +123,43 @@ _LOW_PII_RE = re.compile(
 _CATEGORICAL_CODE_COLS = {"cust_tier_cd", "chnl_src_id", "target_tier_cd"}
 
 
-def _psi_severity(psi: float) -> Literal["INFO", "WARNING", "CRITICAL"]:
-    """Map PSI value to standard drift severity bucket."""
-    if psi >= 0.25:
-        return "CRITICAL"
-    if psi >= 0.10:
-        return "WARNING"
-    return "INFO"
+def _compute_drift_flag_and_severity(
+    psi: float,
+    normalized_wasserstein: float,
+    adjusted_p_value: float,
+) -> tuple[bool, Literal["INFO", "WARNING", "CRITICAL"]]:
+    """Require both adjusted statistical significance and practical shift to flag drift."""
+    practical_shift = (psi >= 0.10) or (normalized_wasserstein >= 0.15)
+    drifted = (adjusted_p_value < 0.05) and practical_shift
+    if not drifted:
+        return False, "INFO"
+    if (psi >= 0.25) or (normalized_wasserstein >= 0.35):
+        return True, "CRITICAL"
+    return True, "WARNING"
+
+
+def _apply_holm_and_gate(metrics: list[DriftMetric]) -> list[DriftMetric]:
+    """Apply Holm-Bonferroni p-value correction across metrics and recompute dual-gated flags."""
+    if not metrics:
+        return []
+    adj_ps = _holm_bonferroni([m.p_value for m in metrics])
+    updated: list[DriftMetric] = []
+    for metric, adj_p in zip(metrics, adj_ps):
+        drifted, severity = _compute_drift_flag_and_severity(
+            psi=metric.psi,
+            normalized_wasserstein=metric.normalized_wasserstein,
+            adjusted_p_value=adj_p,
+        )
+        updated.append(
+            metric.model_copy(
+                update={
+                    "adjusted_p_value": adj_p,
+                    "drifted": drifted,
+                    "severity": severity,
+                }
+            )
+        )
+    return updated
 
 
 def _compute_psi(base_counts: np.ndarray, curr_counts: np.ndarray, eps: float = 1e-6) -> float:
@@ -168,8 +200,10 @@ def compute_numeric_drift(
             current_n=curr_n,
             psi=0.0,
             wasserstein_distance=0.0,
+            normalized_wasserstein=0.0,
             ks_statistic=0.0,
             p_value=1.0,
+            adjusted_p_value=1.0,
             severity="INFO",
             drifted=False,
         )
@@ -204,11 +238,19 @@ def compute_numeric_drift(
         curr_counts, _ = np.histogram(curr_arr, bins=edges)
 
     psi = _compute_psi(base_counts, curr_counts, eps=eps)
-    wass = round(max(0.0, float(stats.wasserstein_distance(base_arr, curr_arr))), 6)
+    wass_raw = max(0.0, float(stats.wasserstein_distance(base_arr, curr_arr)))
+    wass = round(wass_raw, 6)
+    base_std = float(np.std(base_arr))
+    if base_std > 1e-12:
+        scale = base_std
+    else:
+        combined_std = float(np.std(np.concatenate([base_arr, curr_arr])))
+        scale = combined_std if combined_std > 1e-12 else 1.0
+    norm_wass = round(max(0.0, wass_raw / scale), 6)
     ks_res = stats.ks_2samp(base_arr, curr_arr)
     ks_stat = round(max(0.0, min(1.0, float(ks_res.statistic))), 6)
     p_val = round(max(0.0, min(1.0, float(ks_res.pvalue))), 8)
-    severity = _psi_severity(psi)
+    drifted, severity = _compute_drift_flag_and_severity(psi, norm_wass, p_val)
 
     return DriftMetric(
         table_name=table_name,
@@ -220,16 +262,33 @@ def compute_numeric_drift(
         current_n=curr_n,
         psi=psi,
         wasserstein_distance=wass,
+        normalized_wasserstein=norm_wass,
         ks_statistic=ks_stat,
         p_value=p_val,
+        adjusted_p_value=p_val,
         severity=severity,
-        drifted=psi >= 0.10,
+        drifted=drifted,
     )
 
 
 def _normalize_cat_series(series: pd.Series) -> pd.Series:
     cleaned = series.where(~series.isna(), "__MISSING__").astype(str).str.strip()
     return cleaned.replace("", "__MISSING__")
+
+
+def _normalize_discrete_numeric_series(series: pd.Series) -> pd.Series:
+    """Normalize discrete/low-cardinality numeric values into canonical string categories."""
+    num = pd.to_numeric(series, errors="coerce")
+
+    def _fmt(val: float) -> str:
+        if pd.isna(val) or not math.isfinite(float(val)):
+            return "__MISSING__"
+        fval = float(val)
+        if math.isclose(fval, round(fval), rel_tol=0.0, abs_tol=1e-9):
+            return str(int(round(fval)))
+        return f"{fval:g}"
+
+    return num.map(_fmt)
 
 
 def compute_categorical_drift(
@@ -258,8 +317,10 @@ def compute_categorical_drift(
             current_n=curr_n,
             psi=0.0,
             wasserstein_distance=0.0,
+            normalized_wasserstein=0.0,
             ks_statistic=0.0,
             p_value=1.0,
+            adjusted_p_value=1.0,
             severity="INFO",
             drifted=False,
         )
@@ -286,7 +347,7 @@ def compute_categorical_drift(
     else:
         p_val = 1.0
 
-    severity = _psi_severity(psi)
+    drifted, severity = _compute_drift_flag_and_severity(psi, tvd, p_val)
     return DriftMetric(
         table_name=table_name,
         column_name=column_name,
@@ -297,10 +358,12 @@ def compute_categorical_drift(
         current_n=curr_n,
         psi=psi,
         wasserstein_distance=tvd,
+        normalized_wasserstein=tvd,
         ks_statistic=max_delta,
         p_value=p_val,
+        adjusted_p_value=p_val,
         severity=severity,
-        drifted=psi >= 0.10,
+        drifted=drifted,
     )
 
 
@@ -321,36 +384,54 @@ def compare_dataframes(
     )
     metrics: list[DriftMetric] = []
     for col in target_cols:
-        series = baseline_df[col]
+        base_series = baseline_df[col]
+        curr_series = current_df[col]
         is_num = (
-            pd.api.types.is_numeric_dtype(series)
-            and not pd.api.types.is_bool_dtype(series)
+            pd.api.types.is_numeric_dtype(base_series)
+            and pd.api.types.is_numeric_dtype(curr_series)
+            and not pd.api.types.is_bool_dtype(base_series)
+            and not pd.api.types.is_bool_dtype(curr_series)
             and col not in _CATEGORICAL_CODE_COLS
         )
         if is_num:
-            metrics.append(
-                compute_numeric_drift(
-                    baseline_df[col],
-                    current_df[col],
-                    table_name=table_name,
-                    column_name=col,
-                    baseline_period=baseline_period,
-                    current_period=current_period,
-                    n_bins=n_bins,
+            base_valid = pd.to_numeric(base_series, errors="coerce").dropna()
+            curr_valid = pd.to_numeric(curr_series, errors="coerce").dropna()
+            combined_nunique = int(pd.concat([base_valid, curr_valid], ignore_index=True).nunique())
+            if combined_nunique <= 10:
+                metrics.append(
+                    compute_categorical_drift(
+                        _normalize_discrete_numeric_series(base_series),
+                        _normalize_discrete_numeric_series(curr_series),
+                        table_name=table_name,
+                        column_name=col,
+                        baseline_period=baseline_period,
+                        current_period=current_period,
+                    )
                 )
-            )
+            else:
+                metrics.append(
+                    compute_numeric_drift(
+                        base_series,
+                        curr_series,
+                        table_name=table_name,
+                        column_name=col,
+                        baseline_period=baseline_period,
+                        current_period=current_period,
+                        n_bins=n_bins,
+                    )
+                )
         else:
             metrics.append(
                 compute_categorical_drift(
-                    baseline_df[col],
-                    current_df[col],
+                    base_series,
+                    curr_series,
                     table_name=table_name,
                     column_name=col,
                     baseline_period=baseline_period,
                     current_period=current_period,
                 )
             )
-    return metrics
+    return _apply_holm_and_gate(metrics)
 
 
 def _split_temporal_window(
@@ -440,6 +521,7 @@ def run_temporal_drift_audit(tables: dict[str, pd.DataFrame]) -> list[DriftMetri
             )
         )
 
+    all_metrics = _apply_holm_and_gate(all_metrics)
     all_metrics.sort(key=lambda m: (m.psi, m.wasserstein_distance), reverse=True)
     return all_metrics
 
@@ -555,8 +637,6 @@ def generate_semantic_catalog(
     )
 
     if output_path is not None:
-        resolved_out = Path(output_path)
-        resolved_out.parent.mkdir(parents=True, exist_ok=True)
-        resolved_out.write_text(catalog.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(Path(output_path), catalog.model_dump_json(indent=2) + "\n")
 
     return catalog

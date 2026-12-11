@@ -152,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema_version": report.schema_version,
             "run_id": report.run_id,
             "execution_mode": report.execution_mode,
+            "dataset_fingerprint": report.dataset_fingerprint,
             "overall_dq_score": report.overall_dq_score,
             "dataset_summary": report.dataset_summary,
             "anomaly_findings": [
@@ -185,7 +186,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "column_name": d.column_name,
                         "psi": d.psi,
                         "wasserstein_distance": d.wasserstein_distance,
+                        "normalized_wasserstein": d.normalized_wasserstein,
                         "ks_statistic": d.ks_statistic,
+                        "adjusted_p_value": d.adjusted_p_value,
                         "severity": d.severity,
                         "drifted": d.drifted,
                     }

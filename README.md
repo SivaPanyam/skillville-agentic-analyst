@@ -1,5 +1,7 @@
 # Project 1: Agents for Data Scientists on Gemini (BigQuery & Colab Enterprise)
 
+[![CI](https://github.com/SivaPanyam/skillville-agentic-analyst/actions/workflows/ci.yml/badge.svg)](https://github.com/SivaPanyam/skillville-agentic-analyst/actions/workflows/ci.yml)
+
 > **Part 1 of the 5-Part Enterprise Agentic Data Science Series on Google Cloud**
 >
 > **Series Arc:**
@@ -231,17 +233,18 @@ python tests/validate_project.py
 
 In addition to the guided lab, this repository includes a production-ready autonomous auditing skill at [`.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md`](.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md) backed by the `auraretail_agent` v2 package (`schemas.py`, `auditor.py`, `root_cause.py`, `drift_monitor.py`, `sql_guardrails.py`, `hypothesis_engine.py`, `data_loader.py`, `observability.py`, `visualization.py`).
 
-### Verified Benchmark & Diagnostics (`run-9e67b55d8178`)
+### Verified Benchmark & Diagnostics (`run-1a9e2132cd54`)
 
-Running the full v2 pipeline locally (`--mode local --customers 5000 --seed 42 --json-summary`) and executing the test/validation suite produces the following verified outputs:
+Running the full v2 pipeline locally (`--mode local --customers 5000 --seed 42 --docs-images-dir docs/images --json-summary`) and executing the test/validation suite produces the following verified outputs:
 
-| Capability / Gate | Verified Output (`run-9e67b55d8178`) |
+| Capability / Gate | Verified Output (`run-1a9e2132cd54`) |
 |---|---|
-| **Pytest Automated Suite** | **`13 passed`** (`pytest -v` across [`tests/test_dq_anomaly_skill.py`](tests/test_dq_anomaly_skill.py), [`tests/test_pipeline_e2e.py`](tests/test_pipeline_e2e.py), [`tests/test_research_upgrades.py`](tests/test_research_upgrades.py)) |
+| **Pytest Automated Suite** | **`16 passed`** (`pytest -v` across [`tests/test_dq_anomaly_skill.py`](tests/test_dq_anomaly_skill.py), [`tests/test_pipeline_e2e.py`](tests/test_pipeline_e2e.py), [`tests/test_research_upgrades.py`](tests/test_research_upgrades.py)) |
+| **Dataset Fingerprint (SHA-256)** | **`f88de0b85392fa159915c10fcbeaf514830da3818cfd0515535467e74bb70354`** across `5` AuraRetail tables (`80,413` total rows) |
 | **Data Quality Audit** | **`overall_dq_score = 87.94`** across `5` AuraRetail tables (`80,413` total rows) |
-| **Root-Cause Slice `RCS-001`** | **`34.0x` lift** (`68.00%` vs `2.00%` baseline, `51/75` anomalies, `adj_p = 0.0`) on `avg_resolution_hours > 10.8 AND escalated_tickets > 2.5` (full predicate: `avg_resolution_hours > 10.8 AND escalated_tickets > 1.5 AND escalated_tickets > 2.5`) |
-| **Root-Cause Slice `RCS-002`** | **`13.12x` lift** (`90.49%` vs `6.90%` baseline, `790/873` anomalies, `adj_p = 0.0`) on `Electronics` multi-unit orders (`quantity > 1.5 AND product_category == 'Electronics' AND quantity > 2.5`) |
-| **Temporal Drift Monitor** | **`20` drift features checked** across `orders`, `support_tickets`, `web_events`, and `customers`; **`max_psi = 0.015076`** (`support_tickets.resolution_hours`), `0` drifted features (`PSI >= 0.10`) |
+| **Root-Cause Slice `RCS-001`** | **`34.0x` lift** (`68.00%` vs `2.00%` baseline, `51/75` anomalies, `adj_p = 0.0`) on `avg_resolution_hours > 10.8 AND escalated_tickets > 2.5` |
+| **Root-Cause Slice `RCS-002`** | **`13.12x` lift** (`90.49%` vs `6.90%` baseline, `790/873` anomalies, `adj_p = 0.0`) on `quantity > 2.5 AND product_category == 'Electronics'` |
+| **Temporal Drift Monitor** | **`20` drift features checked** across `orders`, `support_tickets`, `web_events`, and `customers`; **`max_psi = 0.015076`** (`support_tickets.resolution_hours`, `normalized_wasserstein = 0.045172`, `adjusted_p_value = 1.0`), `0` drifted features (dual-gated: `adjusted_p_value < 0.05` AND `PSI >= 0.10` or `normalized_wasserstein >= 0.15`) |
 | **Automated Semantic Catalog** | **`43` cataloged columns** in `artifacts/semantic_catalog.json`, **`4` cryptic columns resolved** (`cust_tier_cd`, `chnl_src_id`, `rev_adj_flg`, `target_tier_cd`), Dataplex tags assigned (`7` tag classes across PII, finance, semantic, and ML target governance) |
 | **SQL AST & Cost Guardrails** | **`3` SQL guardrail checks** (`SQLGuardrailValidator`, `max_bytes_billed = 104,857,600`), **`33,157,927` bytes estimated**, **`0` blocked** (`3` allowed) |
 | **Self-Correcting SQL Runner** | **`2` SQL self-corrections succeeded** (`0` failed) on `campaign_tier_churn_probe` (`campaigns -> marketing_campaigns`, `campaign_id -> last_campaign_id`) |

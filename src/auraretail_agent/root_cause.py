@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -63,19 +64,70 @@ def _prepare_tree_features(
     return pd.DataFrame(encoded_cols, index=df.index), provenance
 
 
-def _format_condition(
+def _build_raw_condition(
     enc_col: str,
     threshold: float,
     is_left: bool,
     provenance: dict[str, tuple[str, str, str | None]],
-) -> str:
-    """Format a tree split condition into a human-readable predicate clause."""
+) -> tuple[str, str, str, float | str]:
+    """Record an unrounded tree split condition as (orig_col, kind, op, val)."""
     orig_col, kind, cat_val = provenance[enc_col]
     if kind == "onehot":
         op = "!=" if is_left else "=="
-        return f"{orig_col} {op} '{cat_val}'"
+        return (orig_col, "onehot", op, "" if cat_val is None else cat_val)
     op = "<=" if is_left else ">"
-    return f"{orig_col} {op} {threshold:.3g}"
+    return (orig_col, "numeric", op, float(threshold))
+
+
+def _simplify_path_conditions(
+    conditions: list[tuple[str, str, str, Any]],
+) -> list[str]:
+    """Simplify raw path conditions by tightening numeric bounds and pruning redundant one-hot clauses."""
+    numeric_lower: dict[str, float] = {}
+    numeric_upper: dict[str, float] = {}
+    onehot_eq_cols: set[str] = set()
+
+    for orig_col, kind, op, val in conditions:
+        if kind == "numeric":
+            num_val = float(val)
+            if op == ">":
+                prev = numeric_lower.get(orig_col, -math.inf)
+                numeric_lower[orig_col] = max(prev, num_val)
+            elif op == "<=":
+                prev = numeric_upper.get(orig_col, math.inf)
+                numeric_upper[orig_col] = min(prev, num_val)
+        elif kind == "onehot" and op == "==":
+            onehot_eq_cols.add(orig_col)
+
+    clauses: list[str] = []
+    emitted_numeric: set[tuple[str, str]] = set()
+    emitted_onehot: set[tuple[str, str, str]] = set()
+
+    for orig_col, kind, op, val in conditions:
+        if kind == "numeric":
+            if op == ">":
+                key = (orig_col, ">")
+                if key in emitted_numeric:
+                    continue
+                emitted_numeric.add(key)
+                clauses.append(f"{orig_col} > {numeric_lower[orig_col]:.3g}")
+            elif op == "<=":
+                key = (orig_col, "<=")
+                if key in emitted_numeric:
+                    continue
+                emitted_numeric.add(key)
+                clauses.append(f"{orig_col} <= {numeric_upper[orig_col]:.3g}")
+        elif kind == "onehot":
+            if op == "!=" and orig_col in onehot_eq_cols:
+                continue
+            val_str = str(val)
+            oh_key = (orig_col, op, val_str)
+            if oh_key in emitted_onehot:
+                continue
+            emitted_onehot.add(oh_key)
+            clauses.append(f"{orig_col} {op} '{val_str}'")
+
+    return clauses
 
 
 def discover_root_cause_slices(
@@ -130,22 +182,22 @@ def discover_root_cause_slices(
     leaf_assignments = clf.apply(x_encoded)
     feature_names = list(x_encoded.columns)
 
-    # Walk tree to collect leaf paths
-    leaf_paths: list[tuple[int, list[str]]] = []
+    # Walk tree to collect raw unrounded leaf paths
+    leaf_paths: list[tuple[int, list[tuple[str, str, str, float | str]]]] = []
 
-    def _walk(node_id: int, clauses: list[str]) -> None:
+    def _walk(node_id: int, raw_conds: list[tuple[str, str, str, float | str]]) -> None:
         left = int(tree.children_left[node_id])
         right = int(tree.children_right[node_id])
         if left == -1 and right == -1:
-            leaf_paths.append((node_id, clauses))
+            leaf_paths.append((node_id, raw_conds))
             return
         feat_idx = int(tree.feature[node_id])
         thresh = float(tree.threshold[node_id])
         enc_col = feature_names[feat_idx]
-        left_clause = _format_condition(enc_col, thresh, is_left=True, provenance=provenance)
-        right_clause = _format_condition(enc_col, thresh, is_left=False, provenance=provenance)
-        _walk(left, [*clauses, left_clause])
-        _walk(right, [*clauses, right_clause])
+        left_cond = _build_raw_condition(enc_col, thresh, is_left=True, provenance=provenance)
+        right_cond = _build_raw_condition(enc_col, thresh, is_left=False, provenance=provenance)
+        _walk(left, [*raw_conds, left_cond])
+        _walk(right, [*raw_conds, right_cond])
 
     _walk(0, [])
 
@@ -153,12 +205,13 @@ def discover_root_cause_slices(
     seen_predicates: set[str] = set()
     y_arr = y_bool.to_numpy(dtype=bool)
 
-    for leaf_id, clauses in leaf_paths:
-        if not clauses:
+    for leaf_id, raw_conds in leaf_paths:
+        if not raw_conds:
             continue
-        # Preserve order while deduplicating identical clauses
-        unique_clauses = list(dict.fromkeys(clauses))
-        predicate = " AND ".join(unique_clauses)
+        simplified_clauses = _simplify_path_conditions(raw_conds)
+        if not simplified_clauses:
+            continue
+        predicate = " AND ".join(simplified_clauses)
         if predicate in seen_predicates:
             continue
 
