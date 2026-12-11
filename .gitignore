@@ -5,17 +5,23 @@
 *.json
 !notebooks/*.ipynb
 !data/schemas/*.json
+!.agents/skills/*/references/*.json
 credentials/
 secrets/
 
 # Generated bulk synthetic CSVs (regenerated via data/generate_auraretail_data.py)
 # Keep data/sample_marketing_campaigns.csv tracked for direct DSA CSV upload!
 data/generated/
+artifacts/
+logs/
 
 # Python artifacts
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
 .pytest_cache/

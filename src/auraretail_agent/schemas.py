@@ -1,0 +1,157 @@
+"""Strict Pydantic v2 schemas for AuraRetail DQ, Anomaly & Hypothesis outputs."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def _finite_float(value: Any) -> float:
+    """Validate that a numeric value can be coerced to a finite float (no NaN/Inf)."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean value is not valid for a finite float field")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite float value is not permitted: {value!r}")
+    return parsed
+
+
+FiniteFloat = Annotated[float, BeforeValidator(_finite_float)]
+
+
+class StrictModel(BaseModel):
+    """Base schema model forbidding extra fields and non-finite floats."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class DataQualityIssue(StrictModel):
+    """Single data-quality or semantic-gap finding on a table or column."""
+
+    table_name: str = Field(min_length=1)
+    column_name: str | None = None
+    issue_type: str = Field(min_length=1)
+    severity: Literal["INFO", "WARNING", "CRITICAL"]
+    affected_rows: int = Field(ge=0)
+    affected_pct: FiniteFloat = Field(ge=0.0, le=100.0)
+    description: str = Field(min_length=1)
+    sample_values: list[Any] = Field(default_factory=list)
+
+
+class TableAuditReport(StrictModel):
+    """Structured audit summary for a single warehouse or CSV table."""
+
+    table_name: str = Field(min_length=1)
+    row_count: int = Field(ge=0)
+    column_count: int = Field(ge=0)
+    duplicate_pk_count: int = Field(ge=0)
+    null_rates: dict[str, FiniteFloat] = Field(default_factory=dict)
+    cryptic_columns: list[str] = Field(default_factory=list)
+    issues: list[DataQualityIssue] = Field(default_factory=list)
+    dq_score: FiniteFloat = Field(ge=0.0, le=100.0)
+
+
+class AnomalyFinding(StrictModel):
+    """Univariate or multivariate anomaly detection result."""
+
+    finding_id: str = Field(min_length=1)
+    table_name: str = Field(min_length=1)
+    metric_or_scope: str = Field(min_length=1)
+    method: Literal["modified_z_score", "tukey_iqr", "isolation_forest"]
+    anomaly_count: int = Field(ge=0)
+    anomaly_rate_pct: FiniteFloat = Field(ge=0.0, le=100.0)
+    threshold_summary: str = Field(min_length=1)
+    severity: Literal["INFO", "WARNING", "CRITICAL"]
+    sample_record_ids: list[str] = Field(default_factory=list)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class HypothesisTestResult(StrictModel):
+    """Statistical hypothesis test result with effect size and Holm-Bonferroni correction."""
+
+    hypothesis_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    test_name: str = Field(min_length=1)
+    metric: str = Field(min_length=1)
+    group_a_label: str = Field(min_length=1)
+    group_b_label: str = Field(min_length=1)
+    group_a_n: int = Field(ge=0)
+    group_b_n: int = Field(ge=0)
+    group_a_summary: str = Field(min_length=1)
+    group_b_summary: str = Field(min_length=1)
+    statistic: FiniteFloat
+    p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    adjusted_p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    effect_size_name: str = Field(min_length=1)
+    effect_size: FiniteFloat
+    significant: bool
+    interpretation: str = Field(min_length=1)
+
+
+class SQLRepairAttempt(StrictModel):
+    """Audit record of an automated SQL self-correction attempt."""
+
+    query_name: str = Field(min_length=1)
+    attempt: int = Field(ge=1)
+    original_sql: str = Field(min_length=1)
+    error_message: str = Field(min_length=1)
+    repaired_sql: str | None = None
+    repair_strategy: str = Field(min_length=1)
+    succeeded: bool
+
+
+class ExecutionTrace(StrictModel):
+    """Run-level observability metadata aggregated from JSONL trace logs."""
+
+    run_id: str = Field(min_length=1)
+    entry_point: str = Field(min_length=1)
+    mode: str = Field(min_length=1)
+    log_path: str = Field(min_length=1)
+    total_events: int = Field(ge=0)
+    total_duration_ms: FiniteFloat = Field(ge=0.0)
+    sql_queries_executed: int = Field(ge=0)
+    sql_repairs_succeeded: int = Field(ge=0)
+    sql_repairs_failed: int = Field(ge=0)
+    errors: list[str] = Field(default_factory=list)
+    step_durations_ms: dict[str, FiniteFloat] = Field(default_factory=dict)
+
+
+class ActionableRecommendation(StrictModel):
+    """Prioritized engineering or retention action derived from verified evidence."""
+
+    priority: Literal["P0", "P1", "P2"]
+    category: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    suggested_action: str = Field(min_length=1)
+    related_ids: list[str] = Field(default_factory=list)
+
+
+class PipelineInsightsReport(StrictModel):
+    """Top-level validated output artifact emitted by the AuraRetail agent."""
+
+    schema_version: str = Field(default="1.0.0", min_length=1)
+    run_id: str = Field(min_length=1)
+    generated_at_utc: str = Field(min_length=1)
+    execution_mode: str = Field(min_length=1)
+    dataset_summary: dict[str, int]
+    table_audits: list[TableAuditReport]
+    overall_dq_score: FiniteFloat = Field(ge=0.0, le=100.0)
+    anomalies: list[AnomalyFinding]
+    hypothesis_tests: list[HypothesisTestResult]
+    sql_repairs: list[SQLRepairAttempt]
+    recommendations: list[ActionableRecommendation]
+    chart_paths: dict[str, str]
+    execution_trace: ExecutionTrace
+
+
+def export_json_schema(output_path: Path) -> dict[str, Any]:
+    """Generate and persist the JSON Schema for PipelineInsightsReport."""
+    schema = PipelineInsightsReport.model_json_schema()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    return schema
