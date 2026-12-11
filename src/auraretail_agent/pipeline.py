@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
 from typing import Literal
 from uuid import uuid4
 
@@ -15,19 +16,26 @@ from auraretail_agent.data_loader import (
     create_executor,
     load_local_dataset,
 )
+from auraretail_agent.drift_monitor import generate_semantic_catalog, run_temporal_drift_audit
 from auraretail_agent.hypothesis_engine import SelfCorrectingSQLRunner, run_hypothesis_suite
 from auraretail_agent.observability import TraceLogger
+from auraretail_agent.root_cause import run_root_cause_attribution
 from auraretail_agent.schemas import (
     ActionableRecommendation,
     AnomalyFinding,
+    DriftMetric,
     ExecutionTrace,
     HypothesisTestResult,
     PipelineInsightsReport,
+    RootCauseSlice,
+    SemanticCatalogSummary,
     TableAuditReport,
 )
+from auraretail_agent.sql_guardrails import SQLGuardrailValidator
 from auraretail_agent.visualization import (
     render_anomaly_summary_chart,
     render_churn_drivers_chart,
+    render_root_cause_and_drift_chart,
 )
 
 
@@ -46,12 +54,16 @@ class PipelineConfig:
     project_id: str | None = None
     dataset_id: str | None = None
     location: str = "US"
+    max_bytes_billed: int = 100 * 1024 * 1024
+    docs_images_dir: Path | None = None
 
 
 def _build_recommendations(
     table_audits: list[TableAuditReport],
     anomalies: list[AnomalyFinding],
     hypothesis_tests: list[HypothesisTestResult],
+    root_cause_slices: list[RootCauseSlice] | None = None,
+    drift_metrics: list[DriftMetric] | None = None,
 ) -> list[ActionableRecommendation]:
     """Derive prioritized recommendations strictly from audited evidence."""
     recs: list[ActionableRecommendation] = []
@@ -182,6 +194,42 @@ def _build_recommendations(
             )
         )
 
+    sig_slices = [s for s in (root_cause_slices or []) if s.significant]
+    if sig_slices:
+        top_slice = sig_slices[0]
+        recs.append(
+            ActionableRecommendation(
+                priority="P1",
+                category="root_cause_attribution",
+                title=f"Investigate high-lift anomaly subgroup in {top_slice.table_name}",
+                rationale=top_slice.summary,
+                suggested_action=(
+                    f"Add targeted validation and segment-level monitoring for '{top_slice.predicate}' "
+                    f"({top_slice.lift:.2f}x anomaly lift)."
+                ),
+                related_ids=[s.slice_id for s in sig_slices[:3]],
+            )
+        )
+
+    drifted = [d for d in (drift_metrics or []) if d.drifted]
+    if drifted:
+        top_drift = drifted[0]
+        recs.append(
+            ActionableRecommendation(
+                priority="P1",
+                category="drift_monitoring",
+                title=f"Address temporal distribution drift in {top_drift.table_name}.{top_drift.column_name}",
+                rationale=(
+                    f"Detected {len(drifted)} drifted feature(s); top PSI={top_drift.psi:.4f} "
+                    f"({top_drift.severity}) between {top_drift.baseline_period} and {top_drift.current_period}."
+                ),
+                suggested_action=(
+                    "Recalibrate upstream feature thresholds and verify recent ingestion pipeline changes."
+                ),
+                related_ids=[f"{d.table_name}.{d.column_name}" for d in drifted[:5]],
+            )
+        )
+
     return recs
 
 
@@ -251,12 +299,58 @@ def run_pipeline(
             meta["findings_count"] = len(anomalies)
             meta["total_flagged"] = sum(a.anomaly_count for a in anomalies)
 
-        runner = SelfCorrectingSQLRunner(executor=executor, max_retries=3, logger=logger)
+        with logger.span("root_cause_attribution") as meta:
+            root_cause_slices = run_root_cause_attribution(
+                tables,
+                top_k=6,
+                random_state=cfg.seed,
+            )
+            meta["slices_count"] = len(root_cause_slices)
+            meta["significant_slices"] = sum(1 for s in root_cause_slices if s.significant)
+
+        with logger.span("drift_and_semantic_catalog") as meta:
+            drift_metrics = run_temporal_drift_audit(tables)
+            catalog_path = output_dir / "semantic_catalog.json"
+            semantic_catalog = generate_semantic_catalog(tables, output_path=catalog_path)
+            high_pii_cols = sorted(
+                {
+                    f"{e.table_name}.{e.column_name}"
+                    for e in semantic_catalog.entries
+                    if e.pii_classification == "HIGH"
+                }
+            )
+            tag_counts: dict[str, int] = {}
+            for entry in semantic_catalog.entries:
+                tag_counts[entry.recommended_dataplex_tag] = (
+                    tag_counts.get(entry.recommended_dataplex_tag, 0) + 1
+                )
+            semantic_catalog_summary = SemanticCatalogSummary(
+                catalog_path=str(catalog_path),
+                total_columns=semantic_catalog.total_columns,
+                cryptic_columns_resolved=semantic_catalog.cryptic_columns_resolved,
+                pii_breakdown=semantic_catalog.pii_counts,
+                high_pii_columns=high_pii_cols,
+                dataplex_tags_assigned=tag_counts,
+            )
+            meta["drift_metrics_count"] = len(drift_metrics)
+            meta["drifted_features_count"] = sum(1 for d in drift_metrics if d.drifted)
+            meta["cryptic_columns_resolved"] = semantic_catalog.cryptic_columns_resolved
+
+        validator = SQLGuardrailValidator(max_bytes_billed=cfg.max_bytes_billed)
+        runner = SelfCorrectingSQLRunner(
+            executor=executor,
+            max_retries=3,
+            logger=logger,
+            validator=validator,
+        )
         with logger.span("hypothesis_testing") as meta:
             hypothesis_tests, sql_repairs, features_df, campaign_df = run_hypothesis_suite(runner)
+            sql_guardrail_summary = validator.summarize()
             meta["tests_count"] = len(hypothesis_tests)
             meta["significant_count"] = sum(1 for h in hypothesis_tests if h.significant)
             meta["sql_repairs_count"] = len(sql_repairs)
+            meta["sql_guardrail_allowed"] = sql_guardrail_summary.allowed_count
+            meta["sql_guardrail_blocked"] = sql_guardrail_summary.blocked_count
 
         with logger.span("visualization_and_recommendations") as meta:
             anomaly_chart = render_anomaly_summary_chart(
@@ -271,10 +365,30 @@ def run_pipeline(
                 hypothesis_tests,
                 output_dir / "churn_drivers.png",
             )
-            recommendations = _build_recommendations(table_audits, anomalies, hypothesis_tests)
+            rc_drift_chart = render_root_cause_and_drift_chart(
+                root_cause_slices,
+                drift_metrics,
+                semantic_catalog_summary,
+                sql_guardrail_summary,
+                output_dir / "root_cause_and_drift.png",
+            )
+            if cfg.docs_images_dir is not None:
+                docs_dir = Path(cfg.docs_images_dir)
+                docs_dir.mkdir(parents=True, exist_ok=True)
+                for chart_src in (anomaly_chart, churn_chart, rc_drift_chart):
+                    shutil.copy2(chart_src, docs_dir / chart_src.name)
+
+            recommendations = _build_recommendations(
+                table_audits,
+                anomalies,
+                hypothesis_tests,
+                root_cause_slices=root_cause_slices,
+                drift_metrics=drift_metrics,
+            )
             chart_paths = {
                 "anomaly_summary": str(anomaly_chart),
                 "churn_drivers": str(churn_chart),
+                "root_cause_and_drift": str(rc_drift_chart),
             }
             meta["recommendations_count"] = len(recommendations)
 
@@ -308,6 +422,10 @@ def run_pipeline(
             recommendations=recommendations,
             chart_paths=chart_paths,
             execution_trace=execution_trace,
+            root_cause_slices=root_cause_slices,
+            drift_metrics=drift_metrics,
+            semantic_catalog_summary=semantic_catalog_summary,
+            sql_guardrail_summary=sql_guardrail_summary,
         )
 
         report_path = output_dir / "pipeline_report.json"

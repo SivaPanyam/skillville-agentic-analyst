@@ -80,6 +80,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="BigQuery dataset location (default: US)",
     )
     parser.add_argument(
+        "--max-bytes-billed",
+        type=int,
+        default=100 * 1024 * 1024,
+        help="Maximum estimated scan bytes allowed per SQL query (default: 104857600)",
+    )
+    parser.add_argument(
+        "--docs-images-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to mirror generated PNG charts for documentation",
+    )
+    parser.add_argument(
         "--export-schema",
         type=Path,
         default=None,
@@ -127,12 +139,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         project_id=args.project_id,
         dataset_id=args.dataset_id,
         location=args.location,
+        max_bytes_billed=args.max_bytes_billed,
+        docs_images_dir=args.docs_images_dir,
     )
     report = run_pipeline(config=config, entry_point="cli")
     report_path = Path(args.output_dir) / "pipeline_report.json"
 
     if args.json_summary:
+        drifted_features = [d for d in report.drift_metrics if d.drifted]
+        max_psi = max((d.psi for d in report.drift_metrics), default=0.0)
         summary = {
+            "schema_version": report.schema_version,
             "run_id": report.run_id,
             "execution_mode": report.execution_mode,
             "overall_dq_score": report.overall_dq_score,
@@ -146,6 +163,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
                 for a in report.anomalies
             ],
+            "root_cause_slices": [
+                {
+                    "slice_id": s.slice_id,
+                    "table_name": s.table_name,
+                    "anomaly_scope": s.anomaly_scope,
+                    "predicate": s.predicate,
+                    "lift": s.lift,
+                    "adjusted_p_value": s.adjusted_p_value,
+                    "significant": s.significant,
+                }
+                for s in report.root_cause_slices
+            ],
+            "drift_metrics_summary": {
+                "total_features_checked": len(report.drift_metrics),
+                "drifted_features_count": len(drifted_features),
+                "max_psi": max_psi,
+                "top_features": [
+                    {
+                        "table_name": d.table_name,
+                        "column_name": d.column_name,
+                        "psi": d.psi,
+                        "wasserstein_distance": d.wasserstein_distance,
+                        "ks_statistic": d.ks_statistic,
+                        "severity": d.severity,
+                        "drifted": d.drifted,
+                    }
+                    for d in report.drift_metrics[:5]
+                ],
+            },
+            "semantic_catalog_summary": (
+                report.semantic_catalog_summary.model_dump()
+                if report.semantic_catalog_summary is not None
+                else None
+            ),
+            "sql_guardrail_summary": (
+                {
+                    "max_bytes_billed": report.sql_guardrail_summary.max_bytes_billed,
+                    "total_queries_checked": report.sql_guardrail_summary.total_queries_checked,
+                    "allowed_count": report.sql_guardrail_summary.allowed_count,
+                    "blocked_count": report.sql_guardrail_summary.blocked_count,
+                    "total_estimated_bytes": report.sql_guardrail_summary.total_estimated_bytes,
+                }
+                if report.sql_guardrail_summary is not None
+                else None
+            ),
             "hypothesis_tests": [
                 {
                     "hypothesis_id": h.hypothesis_id,

@@ -14,6 +14,7 @@ from scipy import stats
 from auraretail_agent.data_loader import SQLExecutor, SQLiteExecutor
 from auraretail_agent.observability import TraceLogger
 from auraretail_agent.schemas import HypothesisTestResult, SQLRepairAttempt
+from auraretail_agent.sql_guardrails import SQLGuardrailError, SQLGuardrailValidator
 
 _TABLE_ALIAS_MAP: dict[str, str] = {
     "campaign": "marketing_campaigns",
@@ -194,10 +195,12 @@ class SelfCorrectingSQLRunner:
         executor: SQLExecutor,
         max_retries: int = 3,
         logger: TraceLogger | None = None,
+        validator: SQLGuardrailValidator | None = None,
     ) -> None:
         self.executor = executor
         self.max_retries = max_retries
         self.logger = logger
+        self.validator = validator or SQLGuardrailValidator()
         self.queries_executed = 0
 
     def repair_sql(
@@ -312,14 +315,49 @@ class SelfCorrectingSQLRunner:
         return sql, "no_applicable_repair"
 
     def run(self, query_name: str, sql: str) -> tuple[pd.DataFrame, list[SQLRepairAttempt]]:
-        """Execute SQL query with up to `max_retries` self-correction attempts."""
+        """Execute SQL query with pre-flight guardrails and up to `max_retries` repairs."""
+        try:
+            current_sql = self.validator.validate_readonly_ast(sql)
+        except SQLGuardrailError as exc:
+            self.validator.record_blocked_event(
+                query_name=query_name,
+                sql=sql,
+                executor_type=type(self.executor).__name__,
+                reason=str(exc),
+                ast_valid=False,
+                estimated_bytes=0,
+            )
+            if self.logger is not None:
+                self.logger.log_event(
+                    "sql.guardrail",
+                    status="error",
+                    query_name=query_name,
+                    guardrail_status="blocked",
+                    ast_valid=False,
+                    reason=str(exc),
+                )
+            raise
+
         attempts: list[SQLRepairAttempt] = []
-        current_sql = sql
         pending_attempts: list[SQLRepairAttempt] = []
 
         for retry_idx in range(self.max_retries + 1):
             self.queries_executed += 1
             try:
+                guard_event = self.validator.estimate_and_enforce(
+                    self.executor,
+                    current_sql,
+                    query_name=query_name,
+                )
+                if self.logger is not None:
+                    self.logger.log_event(
+                        "sql.guardrail",
+                        status="ok",
+                        query_name=query_name,
+                        guardrail_status=guard_event.guardrail_status,
+                        estimated_bytes=guard_event.estimated_bytes,
+                        max_bytes_billed=guard_event.max_bytes_billed,
+                    )
                 df = self.executor.execute_query(current_sql)
                 for p in pending_attempts:
                     p.succeeded = True
@@ -333,6 +371,16 @@ class SelfCorrectingSQLRunner:
                         repairs_applied=len(attempts),
                     )
                 return df, attempts
+            except SQLGuardrailError as exc:
+                if self.logger is not None:
+                    self.logger.log_event(
+                        "sql.guardrail",
+                        status="error",
+                        query_name=query_name,
+                        guardrail_status="blocked",
+                        reason=str(exc),
+                    )
+                raise
             except Exception as exc:
                 err_msg = str(exc)
                 if retry_idx >= self.max_retries:

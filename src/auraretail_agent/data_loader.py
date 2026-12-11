@@ -15,17 +15,19 @@ from typing import Any
 
 import pandas as pd
 
+from auraretail_agent.sql_guardrails import SQLGuardrailValidator, build_dry_run_job_config
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
-
-_SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-_SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|[^'])*'")
-_FORBIDDEN_SQL_KW_RE = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM|GRANT|REVOKE|MERGE|CALL)\b",
+_FROM_JOIN_TABLE_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+`?(?:[A-Za-z0-9_.-]+\.)?([A-Za-z_][A-Za-z0-9_]*)`?",
     re.IGNORECASE,
 )
+_VIEW_BASE_TABLES: dict[str, tuple[str, ...]] = {
+    "v_customer_churn_features": ("customers", "orders", "support_tickets", "web_events"),
+    "v_daily_region_revenue": ("orders",),
+}
 
 _SQLITE_VIEWS_SQL = (
     """
@@ -192,34 +194,7 @@ class SQLExecutor(ABC):
     @staticmethod
     def _validate_readonly_sql(sql: str) -> str:
         """Enforce single-statement SELECT/WITH queries and reject DDL/DML keywords."""
-        cleaned = sql.strip()
-        if not cleaned:
-            raise ValueError("SQL query must not be empty")
-        if cleaned.endswith(";"):
-            cleaned = cleaned[:-1].strip()
-        if not cleaned:
-            raise ValueError("SQL query must not be empty")
-
-        stripped = _SQL_BLOCK_COMMENT_RE.sub(" ", cleaned)
-        stripped = _SQL_LINE_COMMENT_RE.sub(" ", stripped)
-        stripped_no_literals = _SQL_SINGLE_QUOTED_RE.sub("''", stripped)
-
-        if ";" in stripped_no_literals:
-            raise ValueError("Multiple SQL statements are not allowed in read-only mode")
-
-        tokens = stripped_no_literals.strip().split()
-        if not tokens:
-            raise ValueError("SQL query contains no executable tokens")
-        first_kw = tokens[0].upper()
-        if first_kw not in {"SELECT", "WITH"}:
-            raise ValueError(f"Only SELECT or WITH read-only queries are permitted (got {first_kw})")
-
-        forbidden_match = _FORBIDDEN_SQL_KW_RE.search(stripped_no_literals)
-        if forbidden_match:
-            raise ValueError(
-                f"Forbidden SQL keyword in read-only query: {forbidden_match.group(1).upper()}"
-            )
-        return cleaned
+        return SQLGuardrailValidator.validate_readonly_ast(sql)
 
     @abstractmethod
     def execute_query(self, sql: str) -> pd.DataFrame:
@@ -239,13 +214,41 @@ class SQLiteExecutor(SQLExecutor):
 
     def __init__(self, dataset: AuraRetailDataset, db_path: str | Path = ":memory:") -> None:
         self._conn = sqlite3.connect(str(db_path))
+        self._table_bytes: dict[str, int] = {}
         for table_name, df in dataset.tables.items():
             if not _SAFE_IDENT_RE.match(table_name):
                 raise ValueError(f"Unsafe table identifier: {table_name}")
+            self._table_bytes[table_name] = int(df.memory_usage(deep=True).sum())
             df.to_sql(table_name, self._conn, if_exists="replace", index=False)
         for view_sql in _SQLITE_VIEWS_SQL:
             self._conn.execute(view_sql)
         self._conn.commit()
+
+    def explain_query_plan(self, sql: str) -> dict[str, Any]:
+        """Run EXPLAIN QUERY PLAN and estimate referenced table memory bytes."""
+        cleaned = self._validate_readonly_sql(sql)
+        rows = self._conn.execute(f"EXPLAIN QUERY PLAN {cleaned}").fetchall()
+        plan_details = [str(row[3]) for row in rows if len(row) >= 4]
+
+        referenced: set[str] = set()
+        for match in _FROM_JOIN_TABLE_RE.finditer(cleaned):
+            tbl = match.group(1)
+            if tbl in _VIEW_BASE_TABLES:
+                referenced.update(_VIEW_BASE_TABLES[tbl])
+            elif tbl in self._table_bytes:
+                referenced.add(tbl)
+
+        for detail in plan_details:
+            for tbl in self._table_bytes:
+                if re.search(rf"\b{re.escape(tbl)}\b", detail):
+                    referenced.add(tbl)
+
+        estimated_bytes = sum(self._table_bytes.get(tbl, 0) for tbl in referenced)
+        return {
+            "referenced_tables": sorted(referenced),
+            "estimated_bytes": int(estimated_bytes),
+            "plan_details": plan_details,
+        }
 
     def execute_query(self, sql: str) -> pd.DataFrame:
         cleaned = self._validate_readonly_sql(sql)
@@ -294,6 +297,14 @@ class BigQueryExecutor(SQLExecutor):
 
             self._client = bigquery.Client(project=self.project_id, location=self.location)
         return self._client
+
+    def dry_run_query(self, sql: str) -> int:
+        """Estimate bytes processed via BigQuery dry-run without executing the query."""
+        cleaned = self._validate_readonly_sql(sql)
+        client = self._get_client()
+        job_config = build_dry_run_job_config()
+        job = client.query(cleaned, job_config=job_config)
+        return int(getattr(job, "total_bytes_processed", 0) or 0)
 
     def execute_query(self, sql: str) -> pd.DataFrame:
         cleaned = self._validate_readonly_sql(sql)

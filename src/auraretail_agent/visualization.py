@@ -12,7 +12,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from auraretail_agent.schemas import AnomalyFinding, HypothesisTestResult
+from auraretail_agent.schemas import (
+    AnomalyFinding,
+    DriftMetric,
+    HypothesisTestResult,
+    RootCauseSlice,
+    SQLGuardrailSummary,
+    SemanticCatalogSummary,
+)
 
 
 def render_anomaly_summary_chart(
@@ -64,6 +71,138 @@ def render_anomaly_summary_chart(
     axes[1].set_ylabel("Ticket count")
     axes[1].legend(fontsize=8)
     axes[1].grid(axis="y", alpha=0.25)
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def render_root_cause_and_drift_chart(
+    root_cause_slices: list[RootCauseSlice],
+    drift_metrics: list[DriftMetric],
+    semantic_summary: SemanticCatalogSummary | None,
+    guardrail_summary: SQLGuardrailSummary | None,
+    output_path: Path,
+) -> Path:
+    """Render a 2x2 summary PNG for root-cause lift, PSI drift, semantic PII, and SQL guardrails."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    fig.suptitle(
+        "AuraRetail Root-Cause Attribution, Drift, Semantic Governance & SQL Guardrails",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    # Panel 1 (Top-Left): Root Cause Lift
+    ax_rc = axes[0, 0]
+    if root_cause_slices:
+        top_rc = list(reversed(root_cause_slices[:6]))
+        rc_labels = [
+            (s.predicate[:38] + "..." if len(s.predicate) > 41 else s.predicate) for s in top_rc
+        ]
+        lifts = [float(s.lift) for s in top_rc]
+        colors = ["#DC2626" if s.significant else "#9CA3AF" for s in top_rc]
+        bars = ax_rc.barh(rc_labels, lifts, color=colors, alpha=0.88)
+        ax_rc.axvline(1.0, color="#111827", linestyle="--", linewidth=1.1, label="Baseline (1.0x)")
+        max_lift = max(lifts) if lifts else 2.0
+        for bar, s in zip(bars, top_rc):
+            ax_rc.text(
+                bar.get_width() + max_lift * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{s.lift:.2f}x (n={s.anomaly_count})",
+                va="center",
+                fontsize=8,
+            )
+        ax_rc.set_xlim(0, max_lift * 1.28)
+        ax_rc.legend(fontsize=8)
+    else:
+        ax_rc.text(0.5, 0.5, "No enriched root-cause slices", ha="center", va="center", transform=ax_rc.transAxes)
+    ax_rc.set_title("Root-Cause Anomaly Attribution (Lift Ratio)")
+    ax_rc.set_xlabel("Lift vs global anomaly rate")
+    ax_rc.grid(axis="x", alpha=0.25)
+
+    # Panel 2 (Top-Right): Feature Drift PSI
+    ax_dr = axes[0, 1]
+    if drift_metrics:
+        top_drift = list(reversed(sorted(drift_metrics, key=lambda d: d.psi, reverse=True)[:8]))
+        dr_labels = [f"{d.table_name}.{d.column_name}" for d in top_drift]
+        psis = [float(d.psi) for d in top_drift]
+        sev_colors = {"CRITICAL": "#DC2626", "WARNING": "#D97706", "INFO": "#2563EB"}
+        colors = [sev_colors.get(d.severity, "#2563EB") for d in top_drift]
+        bars = ax_dr.barh(dr_labels, psis, color=colors, alpha=0.88)
+        ax_dr.axvline(0.10, color="#D97706", linestyle="--", linewidth=1.1, label="Moderate (0.10)")
+        ax_dr.axvline(0.25, color="#DC2626", linestyle=":", linewidth=1.3, label="Significant (0.25)")
+        max_psi = max(psis + [0.30])
+        for bar, d in zip(bars, top_drift):
+            ax_dr.text(
+                bar.get_width() + max_psi * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{d.psi:.4f}",
+                va="center",
+                fontsize=8,
+            )
+        ax_dr.set_xlim(0, max_psi * 1.22)
+        ax_dr.legend(fontsize=8)
+    else:
+        ax_dr.text(0.5, 0.5, "No drift metrics computed", ha="center", va="center", transform=ax_dr.transAxes)
+    ax_dr.set_title("Temporal Feature Drift (Top PSI Features)")
+    ax_dr.set_xlabel("Population Stability Index (PSI)")
+    ax_dr.grid(axis="x", alpha=0.25)
+
+    # Panel 3 (Bottom-Left): Semantic PII Breakdown
+    ax_pii = axes[1, 0]
+    levels = ["NONE", "LOW", "MODERATE", "HIGH"]
+    pii_map = semantic_summary.pii_breakdown if semantic_summary else {}
+    counts = [int(pii_map.get(lvl, 0)) for lvl in levels]
+    pii_colors = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444"]
+    bars = ax_pii.bar(levels, counts, color=pii_colors, alpha=0.88)
+    max_cnt = max(counts + [1])
+    for bar, cnt in zip(bars, counts):
+        ax_pii.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + max_cnt * 0.02,
+            str(cnt),
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+    resolved = semantic_summary.cryptic_columns_resolved if semantic_summary else 0
+    ax_pii.set_ylim(0, max_cnt * 1.18)
+    ax_pii.set_title(f"Semantic Catalog PII Breakdown (Cryptic Resolved={resolved})")
+    ax_pii.set_ylabel("Column count")
+    ax_pii.grid(axis="y", alpha=0.25)
+
+    # Panel 4 (Bottom-Right): SQL Guardrail Byte Budget
+    ax_sq = axes[1, 1]
+    if guardrail_summary and guardrail_summary.events:
+        evts = guardrail_summary.events[-8:]
+        q_labels = [f"{e.query_name} ({e.guardrail_status})" for e in evts]
+        kb_vals = [e.estimated_bytes / 1024.0 for e in evts]
+        q_colors = ["#059669" if e.guardrail_status == "allowed" else "#DC2626" for e in evts]
+        bars = ax_sq.barh(q_labels, kb_vals, color=q_colors, alpha=0.88)
+        max_kb = max(kb_vals + [10.0])
+        for bar, kb in zip(bars, kb_vals):
+            ax_sq.text(
+                bar.get_width() + max_kb * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{kb:,.1f} KB",
+                va="center",
+                fontsize=8,
+            )
+        budget_mb = guardrail_summary.max_bytes_billed / (1024.0 * 1024.0)
+        ax_sq.set_xlim(0, max_kb * 1.25)
+        ax_sq.set_title(
+            f"SQL Guardrail Scan Cost (Budget={budget_mb:.0f} MB, "
+            f"Allowed={guardrail_summary.allowed_count}, Blocked={guardrail_summary.blocked_count})"
+        )
+    else:
+        ax_sq.text(0.5, 0.5, "No SQL guardrail events recorded", ha="center", va="center", transform=ax_sq.transAxes)
+        ax_sq.set_title("SQL Guardrail Byte Budget")
+    ax_sq.set_xlabel("Estimated scan (KB)")
+    ax_sq.grid(axis="x", alpha=0.25)
 
     fig.tight_layout()
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
@@ -136,6 +275,138 @@ def render_churn_drivers_chart(
     axes[1].set_title(f"Churn Rate by Last Campaign ({p_label})")
     axes[1].set_xlim(0, max(35.0, float(camp_stats["churn_rate"].max() * 100.0 + 10.0)) if len(camp_stats) else 35.0)
     axes[1].grid(axis="x", alpha=0.25)
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def render_root_cause_and_drift_chart(
+    root_cause_slices: list[RootCauseSlice],
+    drift_metrics: list[DriftMetric],
+    semantic_summary: SemanticCatalogSummary | None,
+    guardrail_summary: SQLGuardrailSummary | None,
+    output_path: Path,
+) -> Path:
+    """Render a 2x2 summary PNG for root-cause lift, PSI drift, semantic PII, and SQL guardrails."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    fig.suptitle(
+        "AuraRetail Root-Cause Attribution, Drift, Semantic Governance & SQL Guardrails",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    # Panel 1 (Top-Left): Root Cause Lift
+    ax_rc = axes[0, 0]
+    if root_cause_slices:
+        top_rc = list(reversed(root_cause_slices[:6]))
+        rc_labels = [
+            (s.predicate[:38] + "..." if len(s.predicate) > 41 else s.predicate) for s in top_rc
+        ]
+        lifts = [float(s.lift) for s in top_rc]
+        colors = ["#DC2626" if s.significant else "#9CA3AF" for s in top_rc]
+        bars = ax_rc.barh(rc_labels, lifts, color=colors, alpha=0.88)
+        ax_rc.axvline(1.0, color="#111827", linestyle="--", linewidth=1.1, label="Baseline (1.0x)")
+        max_lift = max(lifts) if lifts else 2.0
+        for bar, s in zip(bars, top_rc):
+            ax_rc.text(
+                bar.get_width() + max_lift * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{s.lift:.2f}x (n={s.anomaly_count})",
+                va="center",
+                fontsize=8,
+            )
+        ax_rc.set_xlim(0, max_lift * 1.28)
+        ax_rc.legend(fontsize=8)
+    else:
+        ax_rc.text(0.5, 0.5, "No enriched root-cause slices", ha="center", va="center", transform=ax_rc.transAxes)
+    ax_rc.set_title("Root-Cause Anomaly Attribution (Lift Ratio)")
+    ax_rc.set_xlabel("Lift vs global anomaly rate")
+    ax_rc.grid(axis="x", alpha=0.25)
+
+    # Panel 2 (Top-Right): Feature Drift PSI
+    ax_dr = axes[0, 1]
+    if drift_metrics:
+        top_drift = list(reversed(sorted(drift_metrics, key=lambda d: d.psi, reverse=True)[:8]))
+        dr_labels = [f"{d.table_name}.{d.column_name}" for d in top_drift]
+        psis = [float(d.psi) for d in top_drift]
+        sev_colors = {"CRITICAL": "#DC2626", "WARNING": "#D97706", "INFO": "#2563EB"}
+        colors = [sev_colors.get(d.severity, "#2563EB") for d in top_drift]
+        bars = ax_dr.barh(dr_labels, psis, color=colors, alpha=0.88)
+        ax_dr.axvline(0.10, color="#D97706", linestyle="--", linewidth=1.1, label="Moderate (0.10)")
+        ax_dr.axvline(0.25, color="#DC2626", linestyle=":", linewidth=1.3, label="Significant (0.25)")
+        max_psi = max(psis + [0.30])
+        for bar, d in zip(bars, top_drift):
+            ax_dr.text(
+                bar.get_width() + max_psi * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{d.psi:.4f}",
+                va="center",
+                fontsize=8,
+            )
+        ax_dr.set_xlim(0, max_psi * 1.22)
+        ax_dr.legend(fontsize=8)
+    else:
+        ax_dr.text(0.5, 0.5, "No drift metrics computed", ha="center", va="center", transform=ax_dr.transAxes)
+    ax_dr.set_title("Temporal Feature Drift (Top PSI Features)")
+    ax_dr.set_xlabel("Population Stability Index (PSI)")
+    ax_dr.grid(axis="x", alpha=0.25)
+
+    # Panel 3 (Bottom-Left): Semantic PII Breakdown
+    ax_pii = axes[1, 0]
+    levels = ["NONE", "LOW", "MODERATE", "HIGH"]
+    pii_map = semantic_summary.pii_breakdown if semantic_summary else {}
+    counts = [int(pii_map.get(lvl, 0)) for lvl in levels]
+    pii_colors = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444"]
+    bars = ax_pii.bar(levels, counts, color=pii_colors, alpha=0.88)
+    max_cnt = max(counts + [1])
+    for bar, cnt in zip(bars, counts):
+        ax_pii.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + max_cnt * 0.02,
+            str(cnt),
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+    resolved = semantic_summary.cryptic_columns_resolved if semantic_summary else 0
+    ax_pii.set_ylim(0, max_cnt * 1.18)
+    ax_pii.set_title(f"Semantic Catalog PII Breakdown (Cryptic Resolved={resolved})")
+    ax_pii.set_ylabel("Column count")
+    ax_pii.grid(axis="y", alpha=0.25)
+
+    # Panel 4 (Bottom-Right): SQL Guardrail Byte Budget
+    ax_sq = axes[1, 1]
+    if guardrail_summary and guardrail_summary.events:
+        evts = guardrail_summary.events[-8:]
+        q_labels = [f"{e.query_name} ({e.guardrail_status})" for e in evts]
+        kb_vals = [e.estimated_bytes / 1024.0 for e in evts]
+        q_colors = ["#059669" if e.guardrail_status == "allowed" else "#DC2626" for e in evts]
+        bars = ax_sq.barh(q_labels, kb_vals, color=q_colors, alpha=0.88)
+        max_kb = max(kb_vals + [10.0])
+        for bar, kb in zip(bars, kb_vals):
+            ax_sq.text(
+                bar.get_width() + max_kb * 0.02,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{kb:,.1f} KB",
+                va="center",
+                fontsize=8,
+            )
+        budget_mb = guardrail_summary.max_bytes_billed / (1024.0 * 1024.0)
+        ax_sq.set_xlim(0, max_kb * 1.25)
+        ax_sq.set_title(
+            f"SQL Guardrail Scan Cost (Budget={budget_mb:.0f} MB, "
+            f"Allowed={guardrail_summary.allowed_count}, Blocked={guardrail_summary.blocked_count})"
+        )
+    else:
+        ax_sq.text(0.5, 0.5, "No SQL guardrail events recorded", ha="center", va="center", transform=ax_sq.transAxes)
+        ax_sq.set_title("SQL Guardrail Byte Budget")
+    ax_sq.set_xlabel("Estimated scan (KB)")
+    ax_sq.grid(axis="x", alpha=0.25)
 
     fig.tight_layout()
     fig.savefig(output_path, dpi=150, bbox_inches="tight")

@@ -198,6 +198,102 @@
       "title": "DataQualityIssue",
       "type": "object"
     },
+    "DriftMetric": {
+      "additionalProperties": false,
+      "description": "Distribution shift metric comparing baseline and current temporal windows.",
+      "properties": {
+        "table_name": {
+          "minLength": 1,
+          "title": "Table Name",
+          "type": "string"
+        },
+        "column_name": {
+          "minLength": 1,
+          "title": "Column Name",
+          "type": "string"
+        },
+        "feature_type": {
+          "enum": [
+            "numeric",
+            "categorical"
+          ],
+          "title": "Feature Type",
+          "type": "string"
+        },
+        "baseline_period": {
+          "minLength": 1,
+          "title": "Baseline Period",
+          "type": "string"
+        },
+        "current_period": {
+          "minLength": 1,
+          "title": "Current Period",
+          "type": "string"
+        },
+        "baseline_n": {
+          "minimum": 0,
+          "title": "Baseline N",
+          "type": "integer"
+        },
+        "current_n": {
+          "minimum": 0,
+          "title": "Current N",
+          "type": "integer"
+        },
+        "psi": {
+          "minimum": 0.0,
+          "title": "Psi",
+          "type": "number"
+        },
+        "wasserstein_distance": {
+          "minimum": 0.0,
+          "title": "Wasserstein Distance",
+          "type": "number"
+        },
+        "ks_statistic": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Ks Statistic",
+          "type": "number"
+        },
+        "p_value": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "P Value",
+          "type": "number"
+        },
+        "severity": {
+          "enum": [
+            "INFO",
+            "WARNING",
+            "CRITICAL"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "drifted": {
+          "title": "Drifted",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "table_name",
+        "column_name",
+        "feature_type",
+        "baseline_period",
+        "current_period",
+        "baseline_n",
+        "current_n",
+        "psi",
+        "wasserstein_distance",
+        "ks_statistic",
+        "p_value",
+        "severity",
+        "drifted"
+      ],
+      "title": "DriftMetric",
+      "type": "object"
+    },
     "ExecutionTrace": {
       "additionalProperties": false,
       "description": "Run-level observability metadata aggregated from JSONL trace logs.",
@@ -387,6 +483,205 @@
       "title": "HypothesisTestResult",
       "type": "object"
     },
+    "RootCauseSlice": {
+      "additionalProperties": false,
+      "description": "Statistically validated subgroup explaining concentrated anomaly density.",
+      "properties": {
+        "slice_id": {
+          "minLength": 1,
+          "title": "Slice Id",
+          "type": "string"
+        },
+        "table_name": {
+          "minLength": 1,
+          "title": "Table Name",
+          "type": "string"
+        },
+        "anomaly_scope": {
+          "minLength": 1,
+          "title": "Anomaly Scope",
+          "type": "string"
+        },
+        "predicate": {
+          "minLength": 1,
+          "title": "Predicate",
+          "type": "string"
+        },
+        "slice_size": {
+          "minimum": 1,
+          "title": "Slice Size",
+          "type": "integer"
+        },
+        "anomaly_count": {
+          "minimum": 0,
+          "title": "Anomaly Count",
+          "type": "integer"
+        },
+        "slice_anomaly_rate_pct": {
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "title": "Slice Anomaly Rate Pct",
+          "type": "number"
+        },
+        "global_anomaly_rate_pct": {
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "title": "Global Anomaly Rate Pct",
+          "type": "number"
+        },
+        "lift": {
+          "minimum": 0.0,
+          "title": "Lift",
+          "type": "number"
+        },
+        "p_value": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "P Value",
+          "type": "number"
+        },
+        "adjusted_p_value": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Adjusted P Value",
+          "type": "number"
+        },
+        "significant": {
+          "title": "Significant",
+          "type": "boolean"
+        },
+        "summary": {
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slice_id",
+        "table_name",
+        "anomaly_scope",
+        "predicate",
+        "slice_size",
+        "anomaly_count",
+        "slice_anomaly_rate_pct",
+        "global_anomaly_rate_pct",
+        "lift",
+        "p_value",
+        "adjusted_p_value",
+        "significant",
+        "summary"
+      ],
+      "title": "RootCauseSlice",
+      "type": "object"
+    },
+    "SQLGuardrailEvent": {
+      "additionalProperties": false,
+      "description": "Individual SQL AST & byte-budget guardrail evaluation record.",
+      "properties": {
+        "query_name": {
+          "minLength": 1,
+          "title": "Query Name",
+          "type": "string"
+        },
+        "sql_preview": {
+          "minLength": 1,
+          "title": "Sql Preview",
+          "type": "string"
+        },
+        "executor_type": {
+          "minLength": 1,
+          "title": "Executor Type",
+          "type": "string"
+        },
+        "ast_valid": {
+          "title": "Ast Valid",
+          "type": "boolean"
+        },
+        "estimated_bytes": {
+          "minimum": 0,
+          "title": "Estimated Bytes",
+          "type": "integer"
+        },
+        "max_bytes_billed": {
+          "minimum": 0,
+          "title": "Max Bytes Billed",
+          "type": "integer"
+        },
+        "guardrail_status": {
+          "enum": [
+            "allowed",
+            "blocked",
+            "warning"
+          ],
+          "title": "Guardrail Status",
+          "type": "string"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query_name",
+        "sql_preview",
+        "executor_type",
+        "ast_valid",
+        "estimated_bytes",
+        "max_bytes_billed",
+        "guardrail_status",
+        "reason"
+      ],
+      "title": "SQLGuardrailEvent",
+      "type": "object"
+    },
+    "SQLGuardrailSummary": {
+      "additionalProperties": false,
+      "description": "Aggregate SQL guardrail telemetry across a pipeline execution.",
+      "properties": {
+        "max_bytes_billed": {
+          "minimum": 0,
+          "title": "Max Bytes Billed",
+          "type": "integer"
+        },
+        "total_queries_checked": {
+          "minimum": 0,
+          "title": "Total Queries Checked",
+          "type": "integer"
+        },
+        "allowed_count": {
+          "minimum": 0,
+          "title": "Allowed Count",
+          "type": "integer"
+        },
+        "blocked_count": {
+          "minimum": 0,
+          "title": "Blocked Count",
+          "type": "integer"
+        },
+        "total_estimated_bytes": {
+          "minimum": 0,
+          "title": "Total Estimated Bytes",
+          "type": "integer"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/SQLGuardrailEvent"
+          },
+          "title": "Events",
+          "type": "array"
+        }
+      },
+      "required": [
+        "max_bytes_billed",
+        "total_queries_checked",
+        "allowed_count",
+        "blocked_count",
+        "total_estimated_bytes"
+      ],
+      "title": "SQLGuardrailSummary",
+      "type": "object"
+    },
     "SQLRepairAttempt": {
       "additionalProperties": false,
       "description": "Audit record of an automated SQL self-correction attempt.",
@@ -442,6 +737,61 @@
         "succeeded"
       ],
       "title": "SQLRepairAttempt",
+      "type": "object"
+    },
+    "SemanticCatalogSummary": {
+      "additionalProperties": false,
+      "description": "Compact summary of the semantic catalog embedded in PipelineInsightsReport.",
+      "properties": {
+        "catalog_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Catalog Path"
+        },
+        "total_columns": {
+          "minimum": 0,
+          "title": "Total Columns",
+          "type": "integer"
+        },
+        "cryptic_columns_resolved": {
+          "minimum": 0,
+          "title": "Cryptic Columns Resolved",
+          "type": "integer"
+        },
+        "pii_breakdown": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Pii Breakdown",
+          "type": "object"
+        },
+        "high_pii_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "High Pii Columns",
+          "type": "array"
+        },
+        "dataplex_tags_assigned": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Dataplex Tags Assigned",
+          "type": "object"
+        }
+      },
+      "required": [
+        "total_columns",
+        "cryptic_columns_resolved"
+      ],
+      "title": "SemanticCatalogSummary",
       "type": "object"
     },
     "TableAuditReport": {
@@ -511,7 +861,7 @@
   "description": "Top-level validated output artifact emitted by the AuraRetail agent.",
   "properties": {
     "schema_version": {
-      "default": "1.0.0",
+      "default": "2.0.0",
       "minLength": 1,
       "title": "Schema Version",
       "type": "string"
@@ -588,6 +938,42 @@
     },
     "execution_trace": {
       "$ref": "#/$defs/ExecutionTrace"
+    },
+    "root_cause_slices": {
+      "items": {
+        "$ref": "#/$defs/RootCauseSlice"
+      },
+      "title": "Root Cause Slices",
+      "type": "array"
+    },
+    "drift_metrics": {
+      "items": {
+        "$ref": "#/$defs/DriftMetric"
+      },
+      "title": "Drift Metrics",
+      "type": "array"
+    },
+    "semantic_catalog_summary": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SemanticCatalogSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "sql_guardrail_summary": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SQLGuardrailSummary"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

@@ -131,10 +131,111 @@ class ActionableRecommendation(StrictModel):
     related_ids: list[str] = Field(default_factory=list)
 
 
+class RootCauseSlice(StrictModel):
+    """Statistically validated subgroup explaining concentrated anomaly density."""
+
+    slice_id: str = Field(min_length=1)
+    table_name: str = Field(min_length=1)
+    anomaly_scope: str = Field(min_length=1)
+    predicate: str = Field(min_length=1)
+    slice_size: int = Field(ge=1)
+    anomaly_count: int = Field(ge=0)
+    slice_anomaly_rate_pct: FiniteFloat = Field(ge=0.0, le=100.0)
+    global_anomaly_rate_pct: FiniteFloat = Field(ge=0.0, le=100.0)
+    lift: FiniteFloat = Field(ge=0.0)
+    p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    adjusted_p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    significant: bool
+    summary: str = Field(min_length=1)
+
+
+class DriftMetric(StrictModel):
+    """Distribution shift metric comparing baseline and current temporal windows."""
+
+    table_name: str = Field(min_length=1)
+    column_name: str = Field(min_length=1)
+    feature_type: Literal["numeric", "categorical"]
+    baseline_period: str = Field(min_length=1)
+    current_period: str = Field(min_length=1)
+    baseline_n: int = Field(ge=0)
+    current_n: int = Field(ge=0)
+    psi: FiniteFloat = Field(ge=0.0)
+    wasserstein_distance: FiniteFloat = Field(ge=0.0)
+    ks_statistic: FiniteFloat = Field(ge=0.0, le=1.0)
+    p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    severity: Literal["INFO", "WARNING", "CRITICAL"]
+    drifted: bool
+
+
+class SemanticColumnEntry(StrictModel):
+    """Catalog metadata, cryptic-code mapping, PII classification, and Dataplex tag."""
+
+    table_name: str = Field(min_length=1)
+    column_name: str = Field(min_length=1)
+    inferred_dtype: str = Field(min_length=1)
+    business_name: str = Field(min_length=1)
+    business_description: str = Field(min_length=1)
+    is_cryptic: bool = False
+    code_mappings: dict[str, str] = Field(default_factory=dict)
+    pii_classification: Literal["NONE", "LOW", "MODERATE", "HIGH"]
+    pii_reason: str = Field(min_length=1)
+    recommended_dataplex_tag: str = Field(min_length=1)
+    null_rate: FiniteFloat = Field(ge=0.0, le=1.0)
+    distinct_count: int = Field(ge=0)
+    sample_values: list[str] = Field(default_factory=list)
+
+
+class SemanticCatalog(StrictModel):
+    """Complete column-level semantic catalog and governance classification artifact."""
+
+    catalog_version: str = Field(default="1.0.0", min_length=1)
+    generated_at_utc: str = Field(min_length=1)
+    total_tables: int = Field(ge=0)
+    total_columns: int = Field(ge=0)
+    cryptic_columns_resolved: int = Field(ge=0)
+    pii_counts: dict[str, int] = Field(default_factory=dict)
+    entries: list[SemanticColumnEntry] = Field(default_factory=list)
+
+
+class SemanticCatalogSummary(StrictModel):
+    """Compact summary of the semantic catalog embedded in PipelineInsightsReport."""
+
+    catalog_path: str | None = None
+    total_columns: int = Field(ge=0)
+    cryptic_columns_resolved: int = Field(ge=0)
+    pii_breakdown: dict[str, int] = Field(default_factory=dict)
+    high_pii_columns: list[str] = Field(default_factory=list)
+    dataplex_tags_assigned: dict[str, int] = Field(default_factory=dict)
+
+
+class SQLGuardrailEvent(StrictModel):
+    """Individual SQL AST & byte-budget guardrail evaluation record."""
+
+    query_name: str = Field(min_length=1)
+    sql_preview: str = Field(min_length=1)
+    executor_type: str = Field(min_length=1)
+    ast_valid: bool
+    estimated_bytes: int = Field(ge=0)
+    max_bytes_billed: int = Field(ge=0)
+    guardrail_status: Literal["allowed", "blocked", "warning"]
+    reason: str = Field(min_length=1)
+
+
+class SQLGuardrailSummary(StrictModel):
+    """Aggregate SQL guardrail telemetry across a pipeline execution."""
+
+    max_bytes_billed: int = Field(ge=0)
+    total_queries_checked: int = Field(ge=0)
+    allowed_count: int = Field(ge=0)
+    blocked_count: int = Field(ge=0)
+    total_estimated_bytes: int = Field(ge=0)
+    events: list[SQLGuardrailEvent] = Field(default_factory=list)
+
+
 class PipelineInsightsReport(StrictModel):
     """Top-level validated output artifact emitted by the AuraRetail agent."""
 
-    schema_version: str = Field(default="1.0.0", min_length=1)
+    schema_version: str = Field(default="2.0.0", min_length=1)
     run_id: str = Field(min_length=1)
     generated_at_utc: str = Field(min_length=1)
     execution_mode: str = Field(min_length=1)
@@ -147,6 +248,10 @@ class PipelineInsightsReport(StrictModel):
     recommendations: list[ActionableRecommendation]
     chart_paths: dict[str, str]
     execution_trace: ExecutionTrace
+    root_cause_slices: list[RootCauseSlice] = Field(default_factory=list)
+    drift_metrics: list[DriftMetric] = Field(default_factory=list)
+    semantic_catalog_summary: SemanticCatalogSummary | None = None
+    sql_guardrail_summary: SQLGuardrailSummary | None = None
 
 
 def export_json_schema(output_path: Path) -> dict[str, Any]:
