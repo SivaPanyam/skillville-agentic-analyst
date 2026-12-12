@@ -261,6 +261,127 @@ class SQLGuardrailSummary(StrictModel):
     events: list[SQLGuardrailEvent] = Field(default_factory=list)
 
 
+class RevenueAtRiskItem(StrictModel):
+    """Quantified churn revenue-at-risk estimate for a customer slice with Wilson CI."""
+
+    slice_id: str = Field(min_length=1)
+    table_name: str = Field(min_length=1)
+    predicate: str = Field(min_length=1)
+    affected_customers: int = Field(ge=0)
+    mean_churn_prob: FiniteFloat = Field(ge=0.0, le=1.0)
+    mean_ltv_usd: FiniteFloat = Field(ge=0.0)
+    expected_revenue_at_risk_usd: FiniteFloat = Field(ge=0.0)
+    ci_low_usd: FiniteFloat = Field(ge=0.0)
+    ci_high_usd: FiniteFloat = Field(ge=0.0)
+    confidence_level: FiniteFloat = Field(default=0.95, gt=0.0, lt=1.0)
+    summary: str = Field(default="")
+
+
+class CohortRetentionCell(StrictModel):
+    """Monthly signup cohort retention and clean net revenue cell."""
+
+    signup_month: str = Field(min_length=1)
+    months_since_signup: int = Field(ge=0)
+    cohort_size: int = Field(ge=0)
+    active_customers: int = Field(ge=0)
+    retention_rate: FiniteFloat = Field(ge=0.0, le=1.0)
+    net_revenue_usd: FiniteFloat = Field(default=0.0, ge=0.0)
+
+
+class CampaignUpliftEstimate(StrictModel):
+    """Stratified causal average treatment effect estimate for a marketing campaign."""
+
+    campaign_id: str = Field(min_length=1)
+    campaign_name: str = Field(default="")
+    treated_n: int = Field(ge=0)
+    control_n: int = Field(ge=0)
+    treated_churn_rate: FiniteFloat = Field(ge=0.0, le=1.0)
+    control_churn_rate: FiniteFloat = Field(ge=0.0, le=1.0)
+    naive_ate_pp: FiniteFloat
+    stratified_ate_pp: FiniteFloat
+    selection_bias_pp: FiniteFloat
+    ci_low_pp: FiniteFloat
+    ci_high_pp: FiniteFloat
+    p_value: FiniteFloat = Field(ge=0.0, le=1.0)
+    significant: bool
+    strata_used: list[str] = Field(default_factory=lambda: ["cust_tier_cd", "region"])
+    interpretation: str = Field(default="")
+
+
+class SnapshotRegression(StrictModel):
+    """Detected regression between a baseline run and current run."""
+
+    regression_type: Literal[
+        "dq_score_drop",
+        "new_drifted_feature",
+        "new_high_lift_slice",
+        "revenue_at_risk_surge",
+    ]
+    severity: Literal["INFO", "WARNING", "CRITICAL"]
+    metric_name: str = Field(min_length=1)
+    baseline_value: str = Field(min_length=1)
+    current_value: str = Field(min_length=1)
+    delta_summary: str = Field(min_length=1)
+    github_annotation: str = Field(min_length=1)
+
+
+class RunComparisonReport(StrictModel):
+    """Structured snapshot diff comparing baseline and current pipeline runs."""
+
+    baseline_run_id: str = Field(min_length=1)
+    current_run_id: str = Field(min_length=1)
+    compared_at_utc: str = Field(min_length=1)
+    dq_score_delta: FiniteFloat
+    baseline_dq_score: FiniteFloat = Field(ge=0.0, le=100.0)
+    current_dq_score: FiniteFloat = Field(ge=0.0, le=100.0)
+    baseline_revenue_at_risk_usd: FiniteFloat = Field(default=0.0, ge=0.0)
+    current_revenue_at_risk_usd: FiniteFloat = Field(default=0.0, ge=0.0)
+    revenue_at_risk_delta_usd: FiniteFloat = Field(default=0.0)
+    new_drifted_features: list[str] = Field(default_factory=list)
+    resolved_drifted_features: list[str] = Field(default_factory=list)
+    new_high_lift_slices: list[str] = Field(default_factory=list)
+    regressions: list[SnapshotRegression] = Field(default_factory=list)
+    has_blocking_regression: bool = False
+    github_annotations: list[str] = Field(default_factory=list)
+
+
+class QAResponse(StrictModel):
+    """Grounded natural-language Q&A response backed by report evidence."""
+
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    mode: Literal["gemini_grounded", "deterministic_fallback"]
+    run_id: str = Field(min_length=1)
+    citations: list[str] = Field(default_factory=list)
+    model_name: str | None = None
+
+
+class EvalSuiteResult(StrictModel):
+    """Result summary for a single offline benchmark evaluation suite."""
+
+    suite_name: str = Field(min_length=1)
+    passed: bool
+    cases_total: int = Field(ge=0)
+    cases_passed: int = Field(ge=0)
+    metrics: dict[str, FiniteFloat] = Field(default_factory=dict)
+    details: list[str] = Field(default_factory=list)
+
+
+class EvalBenchmarkReport(StrictModel):
+    """Aggregated evaluation benchmark report across all AuraRetail agent suites."""
+
+    benchmark_version: str = Field(default="1.0.0", min_length=1)
+    generated_at_utc: str = Field(min_length=1)
+    overall_passed: bool
+    suites: list[EvalSuiteResult] = Field(default_factory=list)
+    summary_metrics: dict[str, FiniteFloat] = Field(default_factory=dict)
+
+    @property
+    def all_passed(self) -> bool:
+        """Convenience alias for overall_passed."""
+        return self.overall_passed
+
+
 class PipelineInsightsReport(StrictModel):
     """Top-level validated output artifact emitted by the AuraRetail agent."""
 
@@ -282,6 +403,10 @@ class PipelineInsightsReport(StrictModel):
     drift_metrics: list[DriftMetric] = Field(default_factory=list)
     semantic_catalog_summary: SemanticCatalogSummary | None = None
     sql_guardrail_summary: SQLGuardrailSummary | None = None
+    revenue_at_risk: list[RevenueAtRiskItem] = Field(default_factory=list)
+    total_revenue_at_risk_usd: FiniteFloat = Field(default=0.0, ge=0.0)
+    cohort_retention: list[CohortRetentionCell] = Field(default_factory=list)
+    campaign_uplift: list[CampaignUpliftEstimate] = Field(default_factory=list)
 
 
 def export_json_schema(output_path: Path) -> dict[str, Any]:

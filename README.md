@@ -40,47 +40,58 @@ flowchart LR
         S5["sample_marketing_campaigns.csv (6 rows)"]
     end
 
-    subgraph Backends["Dual Execution Backends"]
+    subgraph Backends["Multi-Backend Execution (--mode auto|local|sqlite|duckdb|bigquery)"]
         B1["SQLiteExecutor (Local Sandbox + EXPLAIN QUERY PLAN)"]
-        B2["BigQueryExecutor (Google Cloud + dry_run=True)"]
+        B2["DuckDBExecutor (Optional duckdb 2.0.1 In-Memory OLAP)"]
+        B3["BigQueryExecutor (Google Cloud + dry_run=True)"]
     end
 
-    subgraph Pipeline["auraretail-dq-anomaly-auditor Skill & auraretail_agent v2 Engine"]
-        P0["sql_guardrails.py (AST Read-Only + BQ Dry-Run / SQLite EXPLAIN Cost Governance)"]
+    subgraph Pipeline["auraretail-dq-anomaly-auditor Skill & auraretail_agent v2.1.0 Engine"]
+        P0["sql_guardrails.py (sqlglot 30.40.0 AST + Transpilation + Lineage + Byte Budget)"]
         P1["auditor.py (TableContract DQ + Mod-Z, Tukey IQR, IsolationForest)"]
         P2["root_cause.py (Subgroup Discovery & Lift + Fisher Exact / Holm-Bonferroni)"]
         P3["drift_monitor.py (PSI / Wasserstein / KS Drift + Semantic Catalog)"]
         P4["hypothesis_engine.py (SelfCorrectingSQLRunner + Holm-Bonferroni)"]
-        P5["observability.py (TraceLogger + Secret/PII Redaction)"]
-        P6["visualization.py (Headless Matplotlib Charts)"]
+        P5["business_impact.py (Revenue-at-Risk Wilson CI, Cohort Retention, Causal Uplift)"]
+        P6["snapshot_diff.py & qa_engine.py (History Diff + Grounded Q&A)"]
+        P7["observability.py (TraceLogger + Secret/PII Redaction)"]
+        P8["visualization.py (Headless Matplotlib Charts)"]
+    end
+
+    subgraph Interfaces["Surfaces & Evaluators"]
+        I1["mcp_server.py (FastMCP auraretail-mcp: 7 Typed Tools)"]
+        I2["app.py (Streamlit Dashboard: 4 KPIs, 5 Tabs)"]
+        I3["evals.py / evals/run_evals.py (4 Fault-Injection Suites)"]
     end
 
     subgraph CI["CI/CD & Quality Gates"]
-        C1[".github/workflows/ci.yml (pytest + validate_project.py)"]
+        C1[".github/workflows/ci.yml (pytest + run_evals.py + validate_project.py)"]
     end
 
     subgraph Outputs["Validated Outputs"]
-        O1["artifacts/pipeline_report.json (Pydantic v2 v2.0.0)"]
+        O1["artifacts/pipeline_report.json (Pydantic v2)"]
         O2["artifacts/semantic_catalog.json (Dataplex Tags + PII)"]
-        O3["docs/images/root_cause_and_drift.png"]
-        O4["docs/images/anomaly_summary.png"]
-        O5["docs/images/churn_drivers.png"]
-        O6["logs/agent_trace.jsonl"]
+        O3["artifacts/eval_report.json (4/4 Fault-Injection Suites)"]
+        O4["docs/images/root_cause_and_drift.png"]
+        O5["docs/images/anomaly_summary.png"]
+        O6["docs/images/churn_drivers.png"]
+        O7["logs/agent_trace.jsonl"]
     end
 
-    S1 & S2 & S3 & S4 & S5 --> B1
-    S1 & S2 & S3 & S4 & S5 --> B2
-    B1 & B2 --> P0
+    S1 & S2 & S3 & S4 & S5 --> B1 & B2 & B3
+    B1 & B2 & B3 --> P0
     P0 --> P1 & P4
     P1 --> P2
-    B1 & B2 --> P3
-    P1 & P2 & P3 & P4 --> P5
-    P1 & P2 & P3 & P4 --> P6
-    P1 & P2 & P3 & P4 --> O1
+    P2 --> P5
+    B1 & B2 & B3 --> P3
+    P1 & P2 & P3 & P4 & P5 --> P6 & P7 & O1
+    P1 & P2 & P3 & P4 --> P8
     P3 --> O2
-    P6 --> O3 & O4 & O5
-    P5 --> O6
-    C1 -.-> Pipeline
+    P8 --> O4 & O5 & O6
+    P7 --> O7
+    O1 & O2 --> I1 & I2
+    I3 --> O3
+    C1 -.-> Pipeline & I3
 ```
 
 ---
@@ -99,12 +110,15 @@ project-01-data-science-agent/
 │               └── output_schema.json
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                             # Automated CI: pytest -v + validate_project.py
+│       └── ci.yml                             # Automated CI: pytest -v + run_evals.py --json + validate_project.py
+├── app.py                                     # Interactive Streamlit dashboard (4 KPIs, 5 tabs)
 ├── config/
 │   └── custom_instructions.md                 # Enterprise Gemini Custom Instructions for Colab Enterprise
 ├── data/
 │   ├── generate_auraretail_data.py            # Zero-dependency Python synthetic dataset generator
 │   └── sample_marketing_campaigns.csv         # Local CSV for DSA "+" / Upload workflow
+├── evals/
+│   └── run_evals.py                           # CLI runner for the 4-suite fault-injection eval harness
 ├── infra/
 │   ├── 01_enable_apis_and_iam.sh              # Enables required GCP APIs & least-privilege IAM roles
 │   ├── 02_load_bigquery_dataset.sh            # Generates data, loads BigQuery tables & analytics views
@@ -114,18 +128,23 @@ project-01-data-science-agent/
 │   ├── 02_bqml_churn_model.sql                # BOOSTED_TREE_CLASSIFIER + ML.EVALUATE + ML.EXPLAIN_PREDICT
 │   └── 03_bqml_revenue_forecast.sql           # Multi-region ARIMA_PLUS forecasting + ML.EXPLAIN_FORECAST
 ├── src/
-│   └── auraretail_agent/                      # Production v2 Autonomous Data Reliability & Attribution Engine
-│       ├── __init__.py
+│   └── auraretail_agent/                      # Production v2.1.0 Autonomous Data Reliability, Impact & Attribution Engine
+│       ├── __init__.py                        # Package exports & __version__ = "2.1.0"
 │       ├── auditor.py                         # Declarative TableContract DQ & multi-method anomaly detection
-│       ├── cli.py                             # CLI entry point & JSON schema exporter
-│       ├── data_loader.py                     # Read-only SQLiteExecutor (EXPLAIN) & BigQueryExecutor (dry_run)
+│       ├── business_impact.py                 # Deduplicated revenue-at-risk (Wilson CI), cohort retention & causal uplift
+│       ├── cli.py                             # CLI entry point (--mode, --save-history, --compare-baseline, --ask)
+│       ├── data_loader.py                     # Read-only SQLiteExecutor, DuckDBExecutor & BigQueryExecutor
 │       ├── drift_monitor.py                   # PSI, Wasserstein, KS-2samp, TVD drift + Semantic Catalog
+│       ├── evals.py                           # Fault-injection eval benchmark suites
 │       ├── hypothesis_engine.py               # Self-correcting SQL loop & Holm-Bonferroni tests
+│       ├── mcp_server.py                      # FastMCP server (auraretail-mcp, 7 typed tools)
 │       ├── observability.py                   # Structured JSONL TraceLogger with secret/PII redaction
-│       ├── pipeline.py                        # End-to-end PipelineInsightsReport (v2.0.0) orchestration
+│       ├── pipeline.py                        # End-to-end PipelineInsightsReport orchestration
+│       ├── qa_engine.py                       # Grounded Q&A (optional google.genai + deterministic citation fallback)
 │       ├── root_cause.py                      # Decision-tree entropy subgroup discovery, lift & Fisher exact
 │       ├── schemas.py                         # Strict Pydantic v2 output schemas
-│       ├── sql_guardrails.py                  # State-machine SQL AST validator & byte-budget cost guardrail
+│       ├── snapshot_diff.py                   # Rolling snapshot history & regression alerts
+│       ├── sql_guardrails.py                  # sqlglot AST validator, dialect transpiler, lineage & byte-budget guardrail
 │       └── visualization.py                   # Headless Matplotlib charts (anomaly, churn, root-cause & drift)
 ├── notebooks/
 │   ├── 01_day_in_the_life_dsa_walkthrough.ipynb  # Complete runnable Colab Enterprise notebook
@@ -133,7 +152,7 @@ project-01-data-science-agent/
 ├── docs/
 │   ├── IMPLEMENTATION_GUIDE.md                # Step-by-step hands-on execution & screenshot checklist
 │   ├── BLOG_POST.md                           # Full publication-ready technical blog post
-│   └── images/                                # Architecture, workflow, semantic-gap & v2 engine visuals
+│   └── images/                                # Architecture, workflow, semantic-gap & diagnostic visuals
 │       ├── anomaly_summary.png
 │       ├── churn_drivers.png
 │       └── root_cause_and_drift.png
@@ -141,9 +160,10 @@ project-01-data-science-agent/
 │   ├── test_dq_anomaly_skill.py               # Unit tests for DQ, anomalies, SQL repair, Holm-Bonferroni
 │   ├── test_pipeline_e2e.py                   # End-to-end pipeline & CLI integration tests
 │   ├── test_research_upgrades.py              # Unit & integration tests for root-cause, drift, catalog & guardrails
+│   ├── test_v21_upgrades.py                   # Unit & integration tests for v2.1.0 capabilities
 │   └── validate_project.py                    # Local syntax, data integrity, notebook & zero-secret checks
 ├── .env.example                               # Configuration template (copy to .env; never commit secrets)
-├── pyproject.toml                             # Package metadata & pytest configuration
+├── pyproject.toml                             # Package metadata (version = "2.1.0"), scripts & pytest config
 ├── requirements.txt                           # Python dependencies (bigframes>=2.0.0, Spark Connect, etc.)
 └── SUBMISSION_BLOG.md                         # Submission-ready technical blog post
 ```
@@ -156,23 +176,38 @@ project-01-data-science-agent/
 ```bash
 python -m pip install -r requirements.txt
 python -m pip install -e ".[dev]"
+# Optional v2.1.0 extras (sqlglot, duckdb, mcp, streamlit, google-genai) or full stack:
+python -m pip install -e ".[v21,dev]"
 ```
 
-### Run the Autonomous DQ, Anomaly & Hypothesis Pipeline (Local Mode)
+### Run the Autonomous DQ, Anomaly & Business Impact Pipeline (`v2.1.0`)
+Supports `--mode auto|local|sqlite|duckdb|bigquery`, rolling snapshot persistence (`--save-history`), baseline regression diffs (`--compare-baseline`), and grounded Q&A (`--ask`).
+
 Bash / Linux / macOS:
 ```bash
-PYTHONPATH=src python -m auraretail_agent.cli --mode local --customers 5000 --seed 42 --json-summary
+PYTHONPATH=src python -m auraretail_agent.cli --mode duckdb --customers 5000 --seed 42 --save-history --json-summary
+PYTHONPATH=src python -m auraretail_agent.cli --mode local --customers 5000 --seed 42 --compare-baseline artifacts/pipeline_report.json --ask "What is total revenue at risk?"
 ```
 
 Windows PowerShell:
 ```powershell
 $env:PYTHONPATH = "src"
-python -m auraretail_agent.cli --mode local --customers 5000 --seed 42 --json-summary
+python -m auraretail_agent.cli --mode duckdb --customers 5000 --seed 42 --save-history --json-summary
 ```
 
-### Run Automated Tests & Repository Validation
+### Launch the Streamlit Dashboard & FastMCP Server
 ```bash
-PYTHONPATH=src python -m pytest -v
+# Interactive Streamlit Dashboard (4 KPIs, 5 tabs)
+streamlit run app.py
+
+# FastMCP Server (7 typed tools via auraretail-mcp console script)
+auraretail-mcp
+```
+
+### Run Automated Tests, Fault-Injection Evals & Repository Validation
+```bash
+python -m pytest -v
+python evals/run_evals.py --json --output artifacts/eval_report.json
 python tests/validate_project.py
 ```
 
@@ -218,7 +253,8 @@ Follow the full step-by-step guide in **[`docs/IMPLEMENTATION_GUIDE.md`](docs/IM
 
 ### 5. Local Validation (No Cloud Spend Required)
 ```bash
-PYTHONPATH=src python -m pytest -v
+python -m pytest -v
+python evals/run_evals.py --json --output artifacts/eval_report.json
 python tests/validate_project.py
 ```
 
@@ -229,26 +265,37 @@ python tests/validate_project.py
 
 ---
 
-## New Agent Skill: `auraretail-dq-anomaly-auditor` (v2 Autonomous Data Reliability, Drift & Root-Cause Attribution Engine)
+## Agent Skill: `auraretail-dq-anomaly-auditor` (`v2.1.0` Autonomous Data Reliability, Business Impact & Attribution Engine)
 
-In addition to the guided lab, this repository includes a production-ready autonomous auditing skill at [`.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md`](.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md) backed by the `auraretail_agent` v2 package (`schemas.py`, `auditor.py`, `root_cause.py`, `drift_monitor.py`, `sql_guardrails.py`, `hypothesis_engine.py`, `data_loader.py`, `observability.py`, `visualization.py`).
+In addition to the guided lab, this repository includes a production-ready autonomous auditing skill at [`.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md`](.agents/skills/auraretail-dq-anomaly-auditor/SKILL.md) backed by the `auraretail_agent` **`v2.1.0`** package (`pyproject.toml`, `auraretail_agent.__version__`).
 
-### Verified Benchmark & Diagnostics (`run-1a9e2132cd54`)
+### What's New in `v2.1.0`
 
-Running the full v2 pipeline locally (`--mode local --customers 5000 --seed 42 --docs-images-dir docs/images --json-summary`) and executing the test/validation suite produces the following verified outputs:
+- **`sqlglot 30.40.0` AST Validation, Dialect Transpilation & Lineage ([`src/auraretail_agent/sql_guardrails.py`](src/auraretail_agent/sql_guardrails.py)):** Full AST read-only validation, cross-dialect transpilation (`bigquery` <-> `sqlite`/`duckdb`), and column/table/CTE lineage extraction.
+- **Multi-Backend Execution with Optional `DuckDBExecutor` (`duckdb 2.0.1`):** Runs seamlessly across `SQLiteExecutor`, `DuckDBExecutor`, and `BigQueryExecutor` via `--mode auto|local|sqlite|duckdb|bigquery` ([`src/auraretail_agent/data_loader.py`](src/auraretail_agent/data_loader.py)).
+- **Business Impact & Causal Analytics ([`src/auraretail_agent/business_impact.py`](src/auraretail_agent/business_impact.py)):** Computes deduplicated revenue-at-risk with 95% Wilson confidence intervals, monthly cohort retention cells, and stratified causal campaign uplift.
+- **Rolling Snapshot History & Regression Alerts ([`src/auraretail_agent/snapshot_diff.py`](src/auraretail_agent/snapshot_diff.py)):** Persists timestamped run snapshots (`--save-history`) and emits structured regression diffs against baselines (`--compare-baseline`).
+- **Grounded Q&A ([`src/auraretail_agent/qa_engine.py`](src/auraretail_agent/qa_engine.py)):** Answers natural-language analytical questions (`--ask`) via optional `google.genai` with a deterministic citation-grounded fallback.
+- **Fault-Injection Eval Harness ([`src/auraretail_agent/evals.py`](src/auraretail_agent/evals.py), [`evals/run_evals.py`](evals/run_evals.py)):** 4 automated adversarial & planted-fault benchmark suites executed in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **FastMCP Server ([`src/auraretail_agent/mcp_server.py`](src/auraretail_agent/mcp_server.py)):** Exposes console script `auraretail-mcp` with 7 typed tools: `audit_data`, `discover_root_causes`, `check_drift`, `get_semantic_catalog`, `run_safe_sql`, `compute_business_impact`, and `ask_analyst`.
+- **Interactive Streamlit Dashboard ([`app.py`](app.py)):** Launch via `streamlit run app.py` featuring 4 top-level KPIs and 5 tabs including a Matplotlib cohort retention heatmap, semantic catalog search, safe SQL runner, and grounded Q&A.
 
-| Capability / Gate | Verified Output (`run-1a9e2132cd54`) |
+### Verified `v2.1.0` Benchmark & Live Execution Outputs
+
+| Capability / Gate | Verified Output (`v2.1.0`) |
 |---|---|
-| **Pytest Automated Suite** | **`16 passed`** (`pytest -v` across [`tests/test_dq_anomaly_skill.py`](tests/test_dq_anomaly_skill.py), [`tests/test_pipeline_e2e.py`](tests/test_pipeline_e2e.py), [`tests/test_research_upgrades.py`](tests/test_research_upgrades.py)) |
-| **Dataset Fingerprint (SHA-256)** | **`f88de0b85392fa159915c10fcbeaf514830da3818cfd0515535467e74bb70354`** across `5` AuraRetail tables (`80,413` total rows) |
-| **Data Quality Audit** | **`overall_dq_score = 87.94`** across `5` AuraRetail tables (`80,413` total rows) |
-| **Root-Cause Slice `RCS-001`** | **`34.0x` lift** (`68.00%` vs `2.00%` baseline, `51/75` anomalies, `adj_p = 0.0`) on `avg_resolution_hours > 10.8 AND escalated_tickets > 2.5` |
-| **Root-Cause Slice `RCS-002`** | **`13.12x` lift** (`90.49%` vs `6.90%` baseline, `790/873` anomalies, `adj_p = 0.0`) on `quantity > 2.5 AND product_category == 'Electronics'` |
-| **Temporal Drift Monitor** | **`20` drift features checked** across `orders`, `support_tickets`, `web_events`, and `customers`; **`max_psi = 0.015076`** (`support_tickets.resolution_hours`, `normalized_wasserstein = 0.045172`, `adjusted_p_value = 1.0`), `0` drifted features (dual-gated: `adjusted_p_value < 0.05` AND `PSI >= 0.10` or `normalized_wasserstein >= 0.15`) |
-| **Automated Semantic Catalog** | **`43` cataloged columns** in `artifacts/semantic_catalog.json`, **`4` cryptic columns resolved** (`cust_tier_cd`, `chnl_src_id`, `rev_adj_flg`, `target_tier_cd`), Dataplex tags assigned (`7` tag classes across PII, finance, semantic, and ML target governance) |
-| **SQL AST & Cost Guardrails** | **`3` SQL guardrail checks** (`SQLGuardrailValidator`, `max_bytes_billed = 104,857,600`), **`33,157,927` bytes estimated**, **`0` blocked** (`3` allowed) |
-| **Self-Correcting SQL Runner** | **`2` SQL self-corrections succeeded** (`0` failed) on `campaign_tier_churn_probe` (`campaigns -> marketing_campaigns`, `campaign_id -> last_campaign_id`) |
-| **CI Quality Gate** | Automated GitHub Actions workflow at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) running `pytest -v` and `tests/validate_project.py` |
+| **Package Version** | **`v2.1.0`** (`pyproject.toml`, `auraretail_agent.__version__`) |
+| **Pytest Automated Suite** | **`24 passed, 2 warnings in 100.30s`** (`python -m pytest -v`) |
+| **Fault-Injection Eval Harness** | **`4/4` suites passed (`100%`)** via `python evals/run_evals.py --json --output artifacts/eval_report.json` |
+| **Project Validation Gate** | **`ALL PROJECT 1 VALIDATION CHECKS PASSED!`** (`47` tracked files scanned before doc edit via `python tests/validate_project.py`) |
+| **DuckDB 5,000-Customer Run** | `run_id = "run-717d46a06908"`, `overall_dq_score = 87.94`, `total_revenue_at_risk_usd = 243252.01`, `sql_repairs_succeeded = 2`, `total_estimated_bytes = 33157927` |
+| **Business Impact: Revenue at Risk** | Deduplicated **`total_revenue_at_risk_usd = $243,252.01`**; `RCS-001` **`$33,209.63`** (95% Wilson CI `[$29,269.89, $35,843.75]`, `n=75`); `RCS-002` **`$65,119.04`** (`n=741`) |
+| **Cohort Retention & Causal Uplift** | **`89` cohort retention cells**; stratified uplift for **`CMP-004`**: `naive_ate_pp=4.9599`, `stratified_ate_pp=5.0391`, `p_value=0.00752416` |
+| **Eval: `root_cause_planted_cohorts`** | `precision_at_k = 1.0`, `recall_at_k = 1.0`, `mean_jaccard = 1.0` (**`4/4`**) |
+| **Eval: `drift_null_and_shift`** | `false_positive_rate = 0.0`, `detection_rate = 1.0` (**`12/12`**) |
+| **Eval: `sql_self_correction_recovery`** | `recovery_rate = 1.0` (`sqlite_recovery_rate = 1.0`, `duckdb_recovery_rate = 1.0`, **`12/12`**) |
+| **Eval: `sql_guardrail_adversarial`** | `guardrail_block_rate = 1.0` (**`38/38` blocked**), `benign_allow_rate = 1.0` (**`4/4` allowed**) |
+| **CI Quality Gate** | Automated GitHub Actions workflow at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) running `pytest -v`, `evals/run_evals.py --json`, and `tests/validate_project.py` |
 
 ### Generated Diagnostic Visuals
 

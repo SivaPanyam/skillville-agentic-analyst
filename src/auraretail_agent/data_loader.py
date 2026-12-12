@@ -112,6 +112,96 @@ _SQLITE_VIEWS_SQL = (
 )
 
 
+_DUCKDB_VIEWS_SQL = (
+    """
+    CREATE OR REPLACE VIEW v_customer_churn_features AS
+    WITH order_agg AS (
+      SELECT
+        customer_id,
+        COUNT(DISTINCT order_id) AS total_orders,
+        SUM(CASE WHEN rev_adj_flg = 'Y' THEN 1 ELSE 0 END) AS adjusted_orders,
+        CASE
+          WHEN COUNT(DISTINCT order_id) = 0 THEN NULL
+          ELSE CAST(SUM(CASE WHEN rev_adj_flg = 'Y' THEN 1 ELSE 0 END) AS DOUBLE) / COUNT(DISTINCT order_id)
+        END AS return_rate,
+        ROUND(SUM(CASE WHEN rev_adj_flg = 'N' AND net_amount_usd > 0 THEN net_amount_usd ELSE 0 END), 2) AS net_lifetime_spend_usd,
+        ROUND(AVG(CASE WHEN net_amount_usd > 0 AND net_amount_usd < 5000 THEN net_amount_usd END), 2) AS avg_order_value_usd,
+        CAST(DATEDIFF('day', TRY_CAST(MAX(order_date) AS DATE), DATE '2026-10-31') AS INTEGER) AS recency_days,
+        COUNT(DISTINCT product_category) AS distinct_categories
+      FROM orders
+      GROUP BY customer_id
+    ),
+    ticket_agg AS (
+      SELECT
+        customer_id,
+        COUNT(DISTINCT ticket_id) AS total_tickets,
+        SUM(is_escalated) AS escalated_tickets,
+        ROUND(AVG(resolution_hours), 2) AS avg_resolution_hours,
+        ROUND(AVG(csat_score), 2) AS avg_csat_score
+      FROM support_tickets
+      GROUP BY customer_id
+    ),
+    event_agg AS (
+      SELECT
+        customer_id,
+        COUNT(DISTINCT event_id) AS web_events_90d,
+        SUM(CASE WHEN event_type = 'add_to_cart' THEN 1 ELSE 0 END) AS add_to_cart_90d,
+        SUM(CASE WHEN event_type = 'checkout_start' THEN 1 ELSE 0 END) AS checkout_starts_90d,
+        ROUND(AVG(session_duration_sec), 1) AS avg_session_sec_90d
+      FROM web_events
+      GROUP BY customer_id
+    )
+    SELECT
+      c.customer_id,
+      c.region,
+      COALESCE(NULLIF(TRIM(CAST(c.age_band AS VARCHAR)), ''), 'Unknown') AS age_band,
+      CAST(c.cust_tier_cd AS VARCHAR) AS cust_tier_cd,
+      c.primary_channel,
+      CAST(c.chnl_src_id AS VARCHAR) AS chnl_src_id,
+      c.tenure_days,
+      c.email_opt_in,
+      COALESCE(NULLIF(TRIM(CAST(c.last_campaign_id AS VARCHAR)), ''), 'NONE') AS last_campaign_id,
+      COALESCE(o.total_orders, 0) AS total_orders,
+      COALESCE(o.adjusted_orders, 0) AS adjusted_orders,
+      ROUND(COALESCE(o.return_rate, 0.0), 4) AS return_rate,
+      COALESCE(o.net_lifetime_spend_usd, 0.0) AS net_lifetime_spend_usd,
+      COALESCE(o.avg_order_value_usd, 0.0) AS avg_order_value_usd,
+      COALESCE(o.recency_days, 365) AS recency_days,
+      COALESCE(o.distinct_categories, 0) AS distinct_categories,
+      COALESCE(t.total_tickets, 0) AS total_tickets,
+      COALESCE(t.escalated_tickets, 0) AS escalated_tickets,
+      COALESCE(t.avg_resolution_hours, 0.0) AS avg_resolution_hours,
+      COALESCE(t.avg_csat_score, 3.5) AS avg_csat_score,
+      COALESCE(e.web_events_90d, 0) AS web_events_90d,
+      COALESCE(e.add_to_cart_90d, 0) AS add_to_cart_90d,
+      COALESCE(e.checkout_starts_90d, 0) AS checkout_starts_90d,
+      COALESCE(e.avg_session_sec_90d, 0.0) AS avg_session_sec_90d,
+      c.churned
+    FROM customers AS c
+    LEFT JOIN order_agg AS o ON c.customer_id = o.customer_id
+    LEFT JOIN ticket_agg AS t ON c.customer_id = t.customer_id
+    LEFT JOIN event_agg AS e ON c.customer_id = e.customer_id
+    """,
+    """
+    CREATE OR REPLACE VIEW v_daily_region_revenue AS
+    SELECT
+      order_date,
+      region,
+      ROUND(SUM(CASE WHEN rev_adj_flg = 'N' AND net_amount_usd > 0 THEN net_amount_usd ELSE 0 END), 2) AS daily_net_revenue,
+      COUNT(DISTINCT order_id) AS order_count
+    FROM orders
+    GROUP BY order_date, region
+    """,
+)
+
+
+def is_duckdb_available() -> bool:
+    """Return True if the optional duckdb package is available."""
+    if "duckdb" in sys.modules:
+        return sys.modules["duckdb"] is not None
+    return importlib.util.find_spec("duckdb") is not None
+
+
 @dataclass
 class AuraRetailDataset:
     """In-memory bundle of the 5 AuraRetail tables and source paths."""
@@ -192,9 +282,9 @@ class SQLExecutor(ABC):
     """Abstract read-only SQL execution engine with schema introspection."""
 
     @staticmethod
-    def _validate_readonly_sql(sql: str) -> str:
+    def _validate_readonly_sql(sql: str, dialect: str | None = None) -> str:
         """Enforce single-statement SELECT/WITH queries and reject DDL/DML keywords."""
-        return SQLGuardrailValidator.validate_readonly_ast(sql)
+        return SQLGuardrailValidator.validate_readonly_ast(sql, dialect=dialect)
 
     @abstractmethod
     def execute_query(self, sql: str) -> pd.DataFrame:
@@ -278,6 +368,78 @@ class SQLiteExecutor(SQLExecutor):
             self._conn = None  # type: ignore[assignment]
 
 
+class DuckDBExecutor(SQLExecutor):
+    """In-memory or file-backed DuckDB analytical executor mirroring AuraRetail tables and views."""
+
+    def __init__(self, dataset: AuraRetailDataset, db_path: str | Path = ":memory:") -> None:
+        import duckdb  # lazy import so core local SQLite mode needs no DuckDB dependency
+
+        self._conn = duckdb.connect(str(db_path))
+        self._table_bytes: dict[str, int] = {}
+        for table_name, df in dataset.tables.items():
+            if not _SAFE_IDENT_RE.match(table_name):
+                raise ValueError(f"Unsafe table identifier: {table_name}")
+            self._table_bytes[table_name] = int(df.memory_usage(deep=True).sum())
+            tmp_view = f"_tmp_reg_{table_name}"
+            self._conn.register(tmp_view, df)
+            self._conn.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM "{tmp_view}"')
+            self._conn.unregister(tmp_view)
+        for view_sql in _DUCKDB_VIEWS_SQL:
+            self._conn.execute(view_sql)
+
+    def explain_query_plan(self, sql: str) -> dict[str, Any]:
+        """Run DuckDB EXPLAIN and estimate referenced table memory bytes."""
+        cleaned = self._validate_readonly_sql(sql, dialect="duckdb")
+        rows = self._conn.execute(f"EXPLAIN {cleaned}").fetchall()
+        plan_details = [str(row[-1]) for row in rows if row]
+
+        referenced: set[str] = set()
+        for match in _FROM_JOIN_TABLE_RE.finditer(cleaned):
+            tbl = match.group(1)
+            if tbl in _VIEW_BASE_TABLES:
+                referenced.update(_VIEW_BASE_TABLES[tbl])
+            elif tbl in self._table_bytes:
+                referenced.add(tbl)
+
+        for detail in plan_details:
+            for tbl in self._table_bytes:
+                if re.search(rf"\b{re.escape(tbl)}\b", detail):
+                    referenced.add(tbl)
+
+        estimated_bytes = sum(self._table_bytes.get(tbl, 0) for tbl in referenced)
+        return {
+            "referenced_tables": sorted(referenced),
+            "estimated_bytes": int(estimated_bytes),
+            "plan_details": plan_details,
+        }
+
+    def execute_query(self, sql: str) -> pd.DataFrame:
+        cleaned = self._validate_readonly_sql(sql, dialect="duckdb")
+        return self._conn.execute(cleaned).fetchdf()
+
+    def introspect_schema(self) -> dict[str, list[dict[str, str]]]:
+        rows = self._conn.execute(
+            "SELECT table_name, column_name, data_type "
+            "FROM information_schema.columns "
+            "WHERE table_schema = 'main' "
+            "ORDER BY table_name, ordinal_position"
+        ).fetchall()
+        schema: dict[str, list[dict[str, str]]] = {}
+        for table_name, column_name, data_type in rows:
+            tbl = str(table_name)
+            if not _SAFE_IDENT_RE.match(tbl):
+                continue
+            schema.setdefault(tbl, []).append(
+                {"column_name": str(column_name), "data_type": str(data_type or "VARCHAR")}
+            )
+        return schema
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None  # type: ignore[assignment]
+
+
 class BigQueryExecutor(SQLExecutor):
     """Read-only Google Cloud BigQuery executor with lazy client import."""
 
@@ -342,12 +504,23 @@ def create_executor(
     dataset_id: str | None = None,
     location: str = "US",
 ) -> SQLExecutor:
-    """Create the appropriate SQLExecutor for 'local' or 'bigquery' execution mode."""
+    """Create the appropriate SQLExecutor for 'auto', 'local', 'sqlite', 'duckdb', or 'bigquery'."""
     normalized = mode.strip().lower()
-    if normalized == "local":
+    if normalized == "auto":
+        if dataset is not None:
+            return DuckDBExecutor(dataset) if is_duckdb_available() else SQLiteExecutor(dataset)
+        if project_id or os.environ.get("PROJECT_ID"):
+            normalized = "bigquery"
+        else:
+            raise ValueError("dataset must be provided for local/auto execution mode")
+    if normalized in {"local", "sqlite"}:
         if dataset is None:
-            raise ValueError("dataset must be provided for local execution mode")
+            raise ValueError("dataset must be provided for local/sqlite execution mode")
         return SQLiteExecutor(dataset)
+    if normalized == "duckdb":
+        if dataset is None:
+            raise ValueError("dataset must be provided for duckdb execution mode")
+        return DuckDBExecutor(dataset)
     if normalized == "bigquery":
         resolved_project = project_id or os.environ.get("PROJECT_ID", "")
         resolved_dataset = dataset_id or os.environ.get("BQ_DATASET", "auraretail_ds")
@@ -357,4 +530,6 @@ def create_executor(
             dataset_id=resolved_dataset,
             location=resolved_location,
         )
-    raise ValueError(f"Unsupported execution mode: {mode!r}. Expected 'local' or 'bigquery'.")
+    raise ValueError(
+        f"Unsupported execution mode: {mode!r}. Expected 'auto', 'local', 'sqlite', 'duckdb', or 'bigquery'."
+    )

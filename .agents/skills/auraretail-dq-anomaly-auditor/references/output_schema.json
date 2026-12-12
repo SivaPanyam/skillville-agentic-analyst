@@ -130,6 +130,149 @@
       "title": "AnomalyFinding",
       "type": "object"
     },
+    "CampaignUpliftEstimate": {
+      "additionalProperties": false,
+      "description": "Stratified causal average treatment effect estimate for a marketing campaign.",
+      "properties": {
+        "campaign_id": {
+          "minLength": 1,
+          "title": "Campaign Id",
+          "type": "string"
+        },
+        "campaign_name": {
+          "default": "",
+          "title": "Campaign Name",
+          "type": "string"
+        },
+        "treated_n": {
+          "minimum": 0,
+          "title": "Treated N",
+          "type": "integer"
+        },
+        "control_n": {
+          "minimum": 0,
+          "title": "Control N",
+          "type": "integer"
+        },
+        "treated_churn_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Treated Churn Rate",
+          "type": "number"
+        },
+        "control_churn_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Control Churn Rate",
+          "type": "number"
+        },
+        "naive_ate_pp": {
+          "title": "Naive Ate Pp",
+          "type": "number"
+        },
+        "stratified_ate_pp": {
+          "title": "Stratified Ate Pp",
+          "type": "number"
+        },
+        "selection_bias_pp": {
+          "title": "Selection Bias Pp",
+          "type": "number"
+        },
+        "ci_low_pp": {
+          "title": "Ci Low Pp",
+          "type": "number"
+        },
+        "ci_high_pp": {
+          "title": "Ci High Pp",
+          "type": "number"
+        },
+        "p_value": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "P Value",
+          "type": "number"
+        },
+        "significant": {
+          "title": "Significant",
+          "type": "boolean"
+        },
+        "strata_used": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Strata Used",
+          "type": "array"
+        },
+        "interpretation": {
+          "default": "",
+          "title": "Interpretation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "campaign_id",
+        "treated_n",
+        "control_n",
+        "treated_churn_rate",
+        "control_churn_rate",
+        "naive_ate_pp",
+        "stratified_ate_pp",
+        "selection_bias_pp",
+        "ci_low_pp",
+        "ci_high_pp",
+        "p_value",
+        "significant"
+      ],
+      "title": "CampaignUpliftEstimate",
+      "type": "object"
+    },
+    "CohortRetentionCell": {
+      "additionalProperties": false,
+      "description": "Monthly signup cohort retention and clean net revenue cell.",
+      "properties": {
+        "signup_month": {
+          "minLength": 1,
+          "title": "Signup Month",
+          "type": "string"
+        },
+        "months_since_signup": {
+          "minimum": 0,
+          "title": "Months Since Signup",
+          "type": "integer"
+        },
+        "cohort_size": {
+          "minimum": 0,
+          "title": "Cohort Size",
+          "type": "integer"
+        },
+        "active_customers": {
+          "minimum": 0,
+          "title": "Active Customers",
+          "type": "integer"
+        },
+        "retention_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Retention Rate",
+          "type": "number"
+        },
+        "net_revenue_usd": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Net Revenue Usd",
+          "type": "number"
+        }
+      },
+      "required": [
+        "signup_month",
+        "months_since_signup",
+        "cohort_size",
+        "active_customers",
+        "retention_rate"
+      ],
+      "title": "CohortRetentionCell",
+      "type": "object"
+    },
     "DataQualityIssue": {
       "additionalProperties": false,
       "description": "Single data-quality or semantic-gap finding on a table or column.",
@@ -494,6 +637,83 @@
         "interpretation"
       ],
       "title": "HypothesisTestResult",
+      "type": "object"
+    },
+    "RevenueAtRiskItem": {
+      "additionalProperties": false,
+      "description": "Quantified churn revenue-at-risk estimate for a customer slice with Wilson CI.",
+      "properties": {
+        "slice_id": {
+          "minLength": 1,
+          "title": "Slice Id",
+          "type": "string"
+        },
+        "table_name": {
+          "minLength": 1,
+          "title": "Table Name",
+          "type": "string"
+        },
+        "predicate": {
+          "minLength": 1,
+          "title": "Predicate",
+          "type": "string"
+        },
+        "affected_customers": {
+          "minimum": 0,
+          "title": "Affected Customers",
+          "type": "integer"
+        },
+        "mean_churn_prob": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Mean Churn Prob",
+          "type": "number"
+        },
+        "mean_ltv_usd": {
+          "minimum": 0.0,
+          "title": "Mean Ltv Usd",
+          "type": "number"
+        },
+        "expected_revenue_at_risk_usd": {
+          "minimum": 0.0,
+          "title": "Expected Revenue At Risk Usd",
+          "type": "number"
+        },
+        "ci_low_usd": {
+          "minimum": 0.0,
+          "title": "Ci Low Usd",
+          "type": "number"
+        },
+        "ci_high_usd": {
+          "minimum": 0.0,
+          "title": "Ci High Usd",
+          "type": "number"
+        },
+        "confidence_level": {
+          "default": 0.95,
+          "exclusiveMaximum": 1.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Confidence Level",
+          "type": "number"
+        },
+        "summary": {
+          "default": "",
+          "title": "Summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slice_id",
+        "table_name",
+        "predicate",
+        "affected_customers",
+        "mean_churn_prob",
+        "mean_ltv_usd",
+        "expected_revenue_at_risk_usd",
+        "ci_low_usd",
+        "ci_high_usd"
+      ],
+      "title": "RevenueAtRiskItem",
       "type": "object"
     },
     "RootCauseSlice": {
@@ -992,6 +1212,33 @@
         }
       ],
       "default": null
+    },
+    "revenue_at_risk": {
+      "items": {
+        "$ref": "#/$defs/RevenueAtRiskItem"
+      },
+      "title": "Revenue At Risk",
+      "type": "array"
+    },
+    "total_revenue_at_risk_usd": {
+      "default": 0.0,
+      "minimum": 0.0,
+      "title": "Total Revenue At Risk Usd",
+      "type": "number"
+    },
+    "cohort_retention": {
+      "items": {
+        "$ref": "#/$defs/CohortRetentionCell"
+      },
+      "title": "Cohort Retention",
+      "type": "array"
+    },
+    "campaign_uplift": {
+      "items": {
+        "$ref": "#/$defs/CampaignUpliftEstimate"
+      },
+      "title": "Campaign Uplift",
+      "type": "array"
     }
   },
   "required": [

@@ -28,5 +28,8 @@ jobs:
       - name: Run pytest suite
         run: python -m pytest -v
 
+      - name: Run fault-injection eval benchmarks
+        run: python evals/run_evals.py --json
+
       - name: Run project validation checks
         run: python tests/validate_project.py

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from auraretail_agent.data_loader import SQLExecutor, SQLiteExecutor
+from auraretail_agent.data_loader import DuckDBExecutor, SQLExecutor, SQLiteExecutor
 from auraretail_agent.observability import TraceLogger
 from auraretail_agent.schemas import HypothesisTestResult, SQLRepairAttempt
 from auraretail_agent.sql_guardrails import SQLGuardrailError, SQLGuardrailValidator
@@ -210,17 +210,19 @@ class SelfCorrectingSQLRunner:
         schema: dict[str, list[dict[str, str]]],
     ) -> tuple[str, str]:
         """Deterministically repair SQL using dialect normalization, alias maps, and schema matching."""
-        # 1. BigQuery -> SQLite dialect normalization
-        if isinstance(self.executor, SQLiteExecutor) or re.search(
-            r"no such function:\s*(COUNTIF|SAFE_DIVIDE)", error_msg, re.IGNORECASE
+        # 1. BigQuery -> SQLite/DuckDB dialect normalization
+        if isinstance(self.executor, (SQLiteExecutor, DuckDBExecutor)) or re.search(
+            r"(?:no such function:\s*|Scalar Function with name\s+)(COUNTIF|SAFE_DIVIDE)",
+            error_msg,
+            re.IGNORECASE,
         ):
             normalized, changed = normalize_bq_to_sqlite(sql)
             if changed and normalized != sql:
                 return normalized, "dialect_normalization_bq_to_sqlite"
 
-        # 2. Missing table repair
+        # 2. Missing table repair (SQLite, BigQuery, DuckDB)
         tbl_match = re.search(
-            r"(?:no such table:\s*|Table\s+`?[^`\s]*\.)([A-Za-z_][A-Za-z0-9_]*)",
+            r"(?:no such table:\s*|Table\s+`?[^`\s]*\.|Table with name\s+\"?)([A-Za-z_][A-Za-z0-9_]*)",
             error_msg,
             re.IGNORECASE,
         )
@@ -238,8 +240,12 @@ class SelfCorrectingSQLRunner:
 
         aliases = _extract_table_aliases(sql)
 
-        # 3. Ambiguous column qualification
-        amb_match = re.search(r"ambiguous column name:\s*([A-Za-z_][A-Za-z0-9_]*)", error_msg, re.IGNORECASE)
+        # 3. Ambiguous column qualification (SQLite, DuckDB)
+        amb_match = re.search(
+            r"(?:ambiguous column name:\s*|Ambiguous reference to column name\s+\"?)([A-Za-z_][A-Za-z0-9_]*)",
+            error_msg,
+            re.IGNORECASE,
+        )
         if amb_match:
             col = amb_match.group(1)
             candidate_aliases: list[str] = []
@@ -266,12 +272,24 @@ class SelfCorrectingSQLRunner:
                 if repaired != sql:
                     return repaired, f"ambiguous_column_qualification:{col}->{preferred_alias}.{col}"
 
-        # 4. Missing column repair (qualified or unqualified)
+        # 4. Missing column repair (qualified or unqualified; SQLite, BigQuery, DuckDB)
         col_match = re.search(
             r"(?:no such column:\s*|Unrecognized name:\s*)(?:([A-Za-z_][A-Za-z0-9_]*)\.)?([A-Za-z_][A-Za-z0-9_]*)",
             error_msg,
             re.IGNORECASE,
         )
+        if not col_match:
+            col_match = re.search(
+                r'Table\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s+does not have a column (?:with )?named?\s+"?([A-Za-z_][A-Za-z0-9_]*)"?',
+                error_msg,
+                re.IGNORECASE,
+            )
+        if not col_match:
+            col_match = re.search(
+                r'Referenced column\s+"?()([A-Za-z_][A-Za-z0-9_]*)"?\s+not found',
+                error_msg,
+                re.IGNORECASE,
+            )
         if col_match:
             qualifier = col_match.group(1)
             bad_col = col_match.group(2)

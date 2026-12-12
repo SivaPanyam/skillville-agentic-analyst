@@ -14,6 +14,11 @@ from uuid import uuid4
 import pandas as pd
 
 from auraretail_agent.auditor import audit_all_tables, detect_anomalies
+from auraretail_agent.business_impact import (
+    compute_causal_campaign_uplift,
+    compute_cohort_retention,
+    compute_revenue_at_risk,
+)
 from auraretail_agent.data_loader import (
     AuraRetailDataset,
     SQLExecutor,
@@ -36,6 +41,7 @@ from auraretail_agent.schemas import (
     TableAuditReport,
     _atomic_write_text,
 )
+from auraretail_agent.snapshot_diff import compare_runs, load_report, save_snapshot
 from auraretail_agent.sql_guardrails import SQLGuardrailValidator
 from auraretail_agent.visualization import (
     render_anomaly_summary_chart,
@@ -48,7 +54,7 @@ from auraretail_agent.visualization import (
 class PipelineConfig:
     """Configuration options for executing the AuraRetail audit pipeline."""
 
-    mode: Literal["local", "bigquery"] = "local"
+    mode: Literal["auto", "local", "sqlite", "duckdb", "bigquery"] = "local"
     n_customers: int = 5000
     seed: int = 42
     data_dir: Path | None = None
@@ -61,6 +67,8 @@ class PipelineConfig:
     location: str = "US"
     max_bytes_billed: int = 100 * 1024 * 1024
     docs_images_dir: Path | None = None
+    save_history: bool = False
+    compare_baseline: Path | None = None
 
 
 def compute_dataset_fingerprint(tables: dict[str, pd.DataFrame]) -> str:
@@ -286,17 +294,10 @@ def run_pipeline(
 
     try:
         with logger.span("load_data", mode=cfg.mode, n_customers=cfg.n_customers, seed=cfg.seed) as meta:
-            if cfg.mode == "local":
-                dataset = load_local_dataset(
-                    data_dir=cfg.data_dir,
-                    campaigns_csv=cfg.campaigns_csv,
-                    n_customers=cfg.n_customers,
-                    seed=cfg.seed,
-                    regenerate=cfg.regenerate,
-                )
-                tables = dataset.tables
-                executor = create_executor("local", dataset=dataset)
-            else:
+            use_bq = cfg.mode == "bigquery" or (
+                cfg.mode == "auto" and bool(cfg.project_id) and bool(cfg.dataset_id) and cfg.data_dir is None
+            )
+            if use_bq:
                 executor = create_executor(
                     "bigquery",
                     project_id=cfg.project_id,
@@ -305,6 +306,17 @@ def run_pipeline(
                 )
                 assert cfg.project_id and cfg.dataset_id
                 tables = _load_bigquery_tables(executor, cfg.project_id, cfg.dataset_id)
+            else:
+                dataset = load_local_dataset(
+                    data_dir=cfg.data_dir,
+                    campaigns_csv=cfg.campaigns_csv,
+                    n_customers=cfg.n_customers,
+                    seed=cfg.seed,
+                    regenerate=cfg.regenerate,
+                )
+                tables = dataset.tables
+                executor = create_executor(cfg.mode, dataset=dataset)
+            meta["executor_type"] = type(executor).__name__
             meta["table_counts"] = {name: int(len(df)) for name, df in tables.items()}
             dataset_fingerprint = compute_dataset_fingerprint(tables)
             meta["dataset_fingerprint"] = dataset_fingerprint
@@ -375,6 +387,19 @@ def run_pipeline(
             meta["sql_repairs_count"] = len(sql_repairs)
             meta["sql_guardrail_allowed"] = sql_guardrail_summary.allowed_count
             meta["sql_guardrail_blocked"] = sql_guardrail_summary.blocked_count
+
+        with logger.span("business_impact") as meta:
+            revenue_at_risk, total_revenue_at_risk_usd = compute_revenue_at_risk(
+                tables,
+                root_cause_slices=root_cause_slices,
+                random_state=cfg.seed,
+            )
+            cohort_retention = compute_cohort_retention(tables)
+            campaign_uplift = compute_causal_campaign_uplift(tables)
+            meta["total_revenue_at_risk_usd"] = total_revenue_at_risk_usd
+            meta["revenue_at_risk_slices"] = len(revenue_at_risk)
+            meta["cohort_cells"] = len(cohort_retention)
+            meta["campaign_uplift_count"] = len(campaign_uplift)
 
         with logger.span("visualization_and_recommendations") as meta:
             anomaly_chart = render_anomaly_summary_chart(
@@ -451,10 +476,29 @@ def run_pipeline(
             drift_metrics=drift_metrics,
             semantic_catalog_summary=semantic_catalog_summary,
             sql_guardrail_summary=sql_guardrail_summary,
+            revenue_at_risk=revenue_at_risk,
+            total_revenue_at_risk_usd=total_revenue_at_risk_usd,
+            cohort_retention=cohort_retention,
+            campaign_uplift=campaign_uplift,
         )
 
         report_path = output_dir / "pipeline_report.json"
         _atomic_write_text(report_path, report.model_dump_json(indent=2) + "\n")
+        if cfg.save_history:
+            snap_path = save_snapshot(report, output_dir)
+            logger.log_event("snapshot.saved", status="ok", snapshot_path=str(snap_path))
+        if cfg.compare_baseline is not None:
+            baseline_report = load_report(Path(cfg.compare_baseline))
+            comparison = compare_runs(baseline_report, report)
+            comparison_path = output_dir / "comparison_report.json"
+            _atomic_write_text(comparison_path, comparison.model_dump_json(indent=2) + "\n")
+            logger.log_event(
+                "snapshot.compared",
+                status="ok",
+                comparison_path=str(comparison_path),
+                regressions_count=len(comparison.regressions),
+                has_blocking_regression=comparison.has_blocking_regression,
+            )
         logger.log_event("pipeline.complete", status="ok", report_path=str(report_path))
         return report
     finally:

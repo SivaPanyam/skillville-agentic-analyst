@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Sequence
 
 from auraretail_agent.pipeline import PipelineConfig, run_pipeline
-from auraretail_agent.schemas import export_json_schema
+from auraretail_agent.qa_engine import answer_question
+from auraretail_agent.schemas import SemanticCatalog, export_json_schema
+from auraretail_agent.snapshot_diff import load_report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -19,7 +21,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["local", "bigquery"],
+        choices=["auto", "local", "sqlite", "duckdb", "bigquery"],
         default="local",
         help="Execution backend mode (default: local)",
     )
@@ -92,6 +94,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional directory to mirror generated PNG charts for documentation",
     )
     parser.add_argument(
+        "--save-history",
+        action="store_true",
+        help="Persist snapshot JSON under output-dir/history/<run_id>.json",
+    )
+    parser.add_argument(
+        "--compare-baseline",
+        type=Path,
+        default=None,
+        help="Compare current run against a baseline pipeline_report.json and write comparison_report.json",
+    )
+    parser.add_argument(
+        "--ask",
+        type=str,
+        default=None,
+        help="Ask a grounded natural-language question about the report",
+    )
+    parser.add_argument(
+        "--report-path",
+        type=Path,
+        default=None,
+        help="Existing pipeline_report.json path to query with --ask without running the pipeline",
+    )
+    parser.add_argument(
         "--export-schema",
         type=Path,
         default=None,
@@ -103,6 +128,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print compact machine-readable JSON summary to stdout",
     )
     return parser
+
+
+def _load_sibling_catalog(report_path: Path) -> SemanticCatalog | None:
+    """Load semantic_catalog.json next to a report file if available."""
+    catalog_path = report_path.parent / "semantic_catalog.json"
+    if catalog_path.exists():
+        return SemanticCatalog.model_validate_json(catalog_path.read_text(encoding="utf-8"))
+    return None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -127,6 +160,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Exported JSON schema to {args.export_schema}")
         return 0
 
+    if args.ask is not None and args.report_path is not None:
+        existing_report = load_report(args.report_path)
+        catalog = _load_sibling_catalog(args.report_path)
+        qa_resp = answer_question(args.ask, existing_report, semantic_catalog=catalog)
+        if args.json_summary:
+            print(qa_resp.model_dump_json(indent=2))
+        else:
+            print(f"[{qa_resp.mode}] ({qa_resp.run_id}) {qa_resp.answer}")
+            if qa_resp.citations:
+                print(f"Citations: {', '.join(qa_resp.citations)}")
+        return 0
+
     config = PipelineConfig(
         mode=args.mode,
         n_customers=args.customers,
@@ -141,9 +186,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         location=args.location,
         max_bytes_billed=args.max_bytes_billed,
         docs_images_dir=args.docs_images_dir,
+        save_history=args.save_history,
+        compare_baseline=args.compare_baseline,
     )
     report = run_pipeline(config=config, entry_point="cli")
     report_path = Path(args.output_dir) / "pipeline_report.json"
+
+    qa_resp = None
+    if args.ask is not None:
+        catalog = _load_sibling_catalog(report_path)
+        qa_resp = answer_question(args.ask, report, semantic_catalog=catalog)
 
     if args.json_summary:
         drifted_features = [d for d in report.drift_metrics if d.drifted]
@@ -224,17 +276,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             ],
             "sql_repairs_succeeded": report.execution_trace.sql_repairs_succeeded,
             "sql_repairs_failed": report.execution_trace.sql_repairs_failed,
+            "total_revenue_at_risk_usd": report.total_revenue_at_risk_usd,
+            "revenue_at_risk": [
+                {
+                    "slice_id": r.slice_id,
+                    "affected_customers": r.affected_customers,
+                    "expected_revenue_at_risk_usd": r.expected_revenue_at_risk_usd,
+                    "ci_low_usd": r.ci_low_usd,
+                    "ci_high_usd": r.ci_high_usd,
+                }
+                for r in report.revenue_at_risk
+            ],
+            "cohort_retention_cells": len(report.cohort_retention),
+            "campaign_uplift": [
+                {
+                    "campaign_id": c.campaign_id,
+                    "naive_ate_pp": c.naive_ate_pp,
+                    "stratified_ate_pp": c.stratified_ate_pp,
+                    "selection_bias_pp": c.selection_bias_pp,
+                    "p_value": c.p_value,
+                    "significant": c.significant,
+                }
+                for c in report.campaign_uplift
+            ],
             "report_path": str(report_path),
             "log_path": report.execution_trace.log_path,
             "chart_paths": report.chart_paths,
         }
+        if qa_resp is not None:
+            summary["qa_response"] = qa_resp.model_dump()
         print(json.dumps(summary, indent=2))
     else:
         print(
             f"Run {report.run_id} complete | overall_dq_score={report.overall_dq_score} | "
             f"anomalies={sum(a.anomaly_count for a in report.anomalies)} | "
+            f"revenue_at_risk=${report.total_revenue_at_risk_usd:,.2f} | "
             f"repairs_ok={report.execution_trace.sql_repairs_succeeded} | report={report_path}"
         )
+        if qa_resp is not None:
+            print(f"QA [{qa_resp.mode}]: {qa_resp.answer}")
     return 0
 
 
