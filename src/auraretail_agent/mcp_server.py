@@ -320,10 +320,16 @@ def call_tool(name: str, **kwargs: Any) -> dict[str, Any]:
 
 
 def create_mcp_server(name: str = "auraretail-analyst") -> Any:
-    """Create and configure a FastMCP server exposing all 7 AuraRetail tools."""
-    from mcp.server.fastmcp import FastMCP  # lazy import
+    """Create and configure an MCP server exposing all 7 AuraRetail tools.
 
-    server = FastMCP(name)
+    Supports both mcp 2.x (`MCPServer`) and mcp 1.x (`FastMCP`).
+    """
+    try:
+        from mcp.server.mcpserver import MCPServer as _ServerCls  # type: ignore[import-not-found]
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as _ServerCls  # type: ignore[no-redef]
+
+    server = _ServerCls(name)
     for fn in TOOL_REGISTRY.values():
         server.tool()(fn)
     return server
